@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 use futures_lite::stream::StreamExt;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use vexrec_core::error::{Result, VexrecError};
 use zbus::blocking::{Connection as BlockingConn, Proxy as BlockingProxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -492,13 +495,144 @@ pub fn portal_save_file(title: &str, current_name: &str) -> Result<Option<PathBu
     })
 }
 
-/// Opens a captured file via `org.freedesktop.portal.OpenURI::OpenFile` (`OwnedFd`) natively without shelling out.
-pub fn open_path_via_portal_or_mime(path: &Path) {
+const NOTIF_CLOSED_GRACE: Duration = Duration::from_secs(5);
+const MAX_PENDING_NOTIFS: usize = 32;
+
+#[derive(Debug, Clone)]
+struct PendingNotification {
+    path: PathBuf,
+    activation_token: Option<String>,
+    closed_at: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct PendingNotificationRegistry {
+    entries: HashMap<u32, PendingNotification>,
+}
+
+impl PendingNotificationRegistry {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| {
+            entry
+                .closed_at
+                .map(|closed| now.saturating_duration_since(closed) <= NOTIF_CLOSED_GRACE)
+                .unwrap_or(true)
+        });
+    }
+
+    fn insert(&mut self, id: u32, path: PathBuf, now: Instant) {
+        self.prune_expired(now);
+        while self.entries.len() >= MAX_PENDING_NOTIFS {
+            // Evict the oldest closed notification first, otherwise lowest id.
+            let evict_id = self
+                .entries
+                .iter()
+                .filter_map(|(k, v)| v.closed_at.map(|t| (*k, t)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k)
+                .or_else(|| self.entries.keys().min().copied());
+            match evict_id {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+        self.entries.insert(
+            id,
+            PendingNotification {
+                path,
+                activation_token: None,
+                closed_at: None,
+            },
+        );
+    }
+
+    fn set_activation_token(&mut self, id: u32, token: String) {
+        if token.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.activation_token = Some(token);
+        }
+    }
+
+    fn mark_closed(&mut self, id: u32, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.closed_at = Some(now);
+        }
+        self.prune_expired(now);
+    }
+
+    fn take_on_action(
+        &mut self,
+        id: u32,
+        action: &str,
+        now: Instant,
+    ) -> Option<(PathBuf, Option<String>)> {
+        if action != "default" && action != "open" {
+            return None;
+        }
+        self.prune_expired(now);
+        self.entries
+            .remove(&id)
+            .map(|entry| (entry.path, entry.activation_token))
+    }
+}
+
+fn is_sandboxed_runtime() -> bool {
+    Path::new("/.flatpak-info").exists()
+        || std::env::var_os("FLATPAK_ID").is_some()
+        || std::env::var_os("SNAP").is_some()
+}
+
+fn spawn_detached_opener(
+    program: &str,
+    args: &[&std::ffi::OsStr],
+    activation_token: Option<&str>,
+) -> bool {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(tok) = activation_token.filter(|t| !t.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok)
+            .env("DESKTOP_STARTUP_ID", tok);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    // Wait briefly so fast helpers (`gio open`) finish and exit codes are checked immediately;
+    // if an external opener blocks (e.g. generic `xdg-open`), reap it asynchronously without blocking.
+    if program == "gio" {
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+
+    std::thread::sleep(Duration::from_millis(40));
+    match child.try_wait() {
+        Ok(Some(status)) => status.success(),
+        Ok(None) => {
+            std::thread::Builder::new()
+                .name("vexrec-open-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                })
+                .ok();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn open_via_portal_open_uri(path: &Path, activation_token: Option<&str>) -> std::result::Result<(), zbus::Error> {
     let Ok(file) = std::fs::File::open(path) else {
-        return;
+        return Err(zbus::Error::Failure(format!("File unavailable: {}", path.display())));
     };
     let fd: OwnedFd = file.into();
-    let res = async_io::block_on(async {
+    async_io::block_on(async {
         let conn = zbus::Connection::session().await?;
         let proxy = zbus::Proxy::new(
             &conn,
@@ -507,129 +641,265 @@ pub fn open_path_via_portal_or_mime(path: &Path) {
             "org.freedesktop.portal.OpenURI",
         )
         .await?;
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        if let Some(tok) = activation_token.filter(|t| !t.is_empty()) {
+            opts.insert("activation_token", Value::from(tok));
+        }
         let _: OwnedObjectPath = proxy
             .call("OpenFile", &("", zbus::zvariant::Fd::from(&fd), opts))
             .await?;
         Ok::<(), zbus::Error>(())
-    });
+    })
+}
 
-    if let Err(e) = res {
-        warn!("OpenURI portal fallback ({e}), trying xdg-open");
-        let _ = std::process::Command::new("xdg-open")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+fn open_path_with_activation(path: &Path, activation_token: Option<&str>) {
+    if !path.exists() {
+        warn!(path = %path.display(), "Cannot open notification target: file does not exist");
+        return;
+    }
+
+    info!(path = %path.display(), "Opening captured media in default application");
+
+    if is_sandboxed_runtime() {
+        match open_via_portal_open_uri(path, activation_token) {
+            Ok(()) => return,
+            Err(e) => warn!("OpenURI portal failed in sandbox ({e}), falling back to host MIME openers"),
+        }
+    }
+
+    // On host Linux, `gio open` and `xdg-open` launch the configured XDG default application directly
+    // without popping up `xdg-desktop-portal-gnome`'s "Open With..." chooser modal.
+    let open_arg = std::ffi::OsStr::new("open");
+    let path_os = path.as_os_str();
+    if spawn_detached_opener("gio", &[open_arg, path_os], activation_token) {
+        return;
+    }
+    if spawn_detached_opener("xdg-open", &[path_os], activation_token) {
+        return;
+    }
+
+    if let Err(e) = open_via_portal_open_uri(path, activation_token) {
+        warn!(path = %path.display(), "All default-application openers failed: {e}");
     }
 }
 
-/// Pure-Rust `org.freedesktop.Notifications` daemon client with persistent `ActionInvoked` handling.
+/// Opens a captured file in the desktop's configured default application (host MIME opener or Portal fallback).
+pub fn open_path_via_portal_or_mime(path: &Path) {
+    open_path_with_activation(path, None);
+}
+
+struct NotifyRequest {
+    icon: String,
+    title: String,
+    body: String,
+    path: PathBuf,
+}
+
+/// Pure-Rust `org.freedesktop.Notifications` client using a single persistent D-Bus connection.
+///
+/// Sending `Notify` and receiving `ActionInvoked`/`ActivationToken`/`NotificationClosed` on the same
+/// connection preserves GNOME Shell `desktop-entry` app sources and avoids close/activate races.
 pub struct NotificationHub {
-    pending: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    req_tx: mpsc::Sender<NotifyRequest>,
+    wake_tx: Mutex<Option<UnixStream>>,
 }
 
 impl NotificationHub {
     pub fn start() -> Self {
-        let pending: Arc<Mutex<HashMap<u32, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
-        let pending_bg = pending.clone();
+        let (req_tx, req_rx) = mpsc::channel::<NotifyRequest>();
+        let (wake_tx, wake_rx) = match UnixStream::pair() {
+            Ok((tx, rx)) => {
+                let _ = tx.set_nonblocking(true);
+                let _ = rx.set_nonblocking(true);
+                (Some(tx), Some(rx))
+            }
+            Err(_) => (None, None),
+        };
 
-        std::thread::Builder::new()
-            .name("vexrec-dbus-notify".into())
-            .spawn(move || {
-                let _ = async_io::block_on(async move {
-                    let conn = zbus::Connection::session().await?;
-                    let proxy = zbus::Proxy::new(
-                        &conn,
-                        "org.freedesktop.Notifications",
-                        "/org/freedesktop/Notifications",
-                        "org.freedesktop.Notifications",
-                    )
-                    .await?;
+        if let Some(wake_rx) = wake_rx {
+            std::thread::Builder::new()
+                .name("vexrec-dbus-notify".into())
+                .spawn(move || {
+                    run_notification_worker(req_rx, wake_rx);
+                })
+                .ok();
+        }
 
-                    let mut actions_stream = proxy.receive_signal("ActionInvoked").await?;
-                    let mut closed_stream = proxy.receive_signal("NotificationClosed").await?;
-
-                    loop {
-                        futures_lite::future::or(
-                            async {
-                                if let Some(msg) = actions_stream.next().await {
-                                    if let Ok((id, action)) = msg.body().deserialize::<(u32, String)>() {
-                                        if action == "default" || action == "open" {
-                                            if let Some(p) = pending_bg.lock().unwrap().remove(&id) {
-                                                std::thread::spawn(move || open_path_via_portal_or_mime(&p));
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            async {
-                                if let Some(msg) = closed_stream.next().await {
-                                    if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
-                                        pending_bg.lock().unwrap().remove(&id);
-                                    }
-                                }
-                            },
-                        )
-                        .await;
-                    }
-                    #[allow(unreachable_code)]
-                    Ok::<(), zbus::Error>(())
-                });
-            })
-            .ok();
-
-        Self { pending }
+        Self {
+            req_tx,
+            wake_tx: Mutex::new(wake_tx),
+        }
     }
 
     pub fn notify_saved(&self, icon: &str, title: &str, body: &str, path: PathBuf) {
-        let pending = self.pending.clone();
-        let icon = icon.to_string();
-        let title = title.to_string();
-        let body = body.to_string();
-        let is_video = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "gif"))
-            .unwrap_or(false);
-        let label = if is_video { "Open Video" } else { "Open Screenshot" };
+        let req = NotifyRequest {
+            icon: icon.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            path,
+        };
+        if self.req_tx.send(req).is_err() {
+            return;
+        }
+        if let Ok(mut guard) = self.wake_tx.lock() {
+            if let Some(tx) = guard.as_mut() {
+                let _ = tx.write_all(&[1u8]);
+            }
+        }
+    }
+}
 
-        std::thread::spawn(move || {
-            let Ok(conn) = BlockingConn::session() else {
-                return;
-            };
-            let Ok(proxy) = BlockingProxy::new(
-                &conn,
-                "org.freedesktop.Notifications",
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-            ) else {
-                return;
-            };
-            let actions = vec!["default", label, "open", label];
-            let hints: HashMap<&str, Value<'_>> = HashMap::new();
-            let res: std::result::Result<u32, _> = proxy.call(
+fn notification_action_label(path: &Path) -> &'static str {
+    let is_video = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "gif"))
+        .unwrap_or(false);
+    if is_video {
+        "Open Video"
+    } else {
+        "Open Screenshot"
+    }
+}
+
+fn drain_nonblocking_pipe(stream: &mut UnixStream) {
+    let mut buf = [0u8; 64];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn run_notification_worker(mut req_rx: mpsc::Receiver<NotifyRequest>, mut wake_rx: UnixStream) {
+    loop {
+        let res = async_io::block_on(run_notification_dbus_session(&mut req_rx, &mut wake_rx));
+        if let Err(e) = res {
+            warn!("D-Bus notification worker reconnecting after error: {e}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+async fn run_notification_dbus_session(
+    req_rx: &mut mpsc::Receiver<NotifyRequest>,
+    wake_rx: &mut UnixStream,
+) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await?;
+
+    let mut signals = proxy.receive_all_signals().await?;
+    let async_wake = async_io::Async::new(
+        wake_rx
+            .try_clone()
+            .map_err(|e| zbus::Error::InputOutput(Arc::new(e)))?,
+    )?;
+    let mut registry = PendingNotificationRegistry::default();
+
+    // Flush any requests queued before the D-Bus connection came up.
+    dispatch_pending_notifications(&proxy, req_rx, wake_rx, &mut registry).await;
+
+    enum HubEvent {
+        Wake,
+        Signal(Option<zbus::Message>),
+    }
+
+    loop {
+        let wake_fut = async {
+            let _ = async_wake.readable().await;
+            HubEvent::Wake
+        };
+        let sig_fut = async { HubEvent::Signal(signals.next().await) };
+
+        match futures_lite::future::or(wake_fut, sig_fut).await {
+            HubEvent::Wake => {
+                dispatch_pending_notifications(&proxy, req_rx, wake_rx, &mut registry).await;
+            }
+            HubEvent::Signal(Some(msg)) => {
+                let header = msg.header();
+                let Some(member) = header.member() else {
+                    continue;
+                };
+                match member.as_str() {
+                    "ActivationToken" => {
+                        if let Ok((id, token)) = msg.body().deserialize::<(u32, String)>() {
+                            registry.set_activation_token(id, token);
+                        }
+                    }
+                    "ActionInvoked" => {
+                        if let Ok((id, action)) = msg.body().deserialize::<(u32, String)>() {
+                            debug!(id, %action, "Desktop notification action invoked");
+                            if let Some((path, token)) =
+                                registry.take_on_action(id, &action, Instant::now())
+                            {
+                                std::thread::Builder::new()
+                                    .name("vexrec-open-capture".into())
+                                    .spawn(move || open_path_with_activation(&path, token.as_deref()))
+                                    .ok();
+                            }
+                        }
+                    }
+                    "NotificationClosed" => {
+                        if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
+                            registry.mark_closed(id, Instant::now());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            HubEvent::Signal(None) => {
+                return Err(zbus::Error::Failure("Notification signal stream ended".into()));
+            }
+        }
+    }
+}
+
+async fn dispatch_pending_notifications(
+    proxy: &zbus::Proxy<'_>,
+    req_rx: &mut mpsc::Receiver<NotifyRequest>,
+    wake_rx: &mut UnixStream,
+    registry: &mut PendingNotificationRegistry,
+) {
+    drain_nonblocking_pipe(wake_rx);
+    while let Ok(req) = req_rx.try_recv() {
+        let label = notification_action_label(&req.path);
+        let actions = vec!["default", label, "open", label];
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert("desktop-entry", Value::from("vexrec"));
+
+        match proxy
+            .call::<_, _, u32>(
                 "Notify",
                 &(
                     "Vexrec",
                     0u32,
-                    icon.as_str(),
-                    title.as_str(),
-                    body.as_str(),
+                    req.icon.as_str(),
+                    req.title.as_str(),
+                    req.body.as_str(),
                     actions,
                     hints,
                     8000i32,
                 ),
-            );
-            if let Ok(nid) = res {
-                let mut map = pending.lock().unwrap();
-                if map.len() > 32 {
-                    map.clear();
-                }
-                map.insert(nid, path);
+            )
+            .await
+        {
+            Ok(nid) => {
+                debug!(nid, path = %req.path.display(), "Desktop notification sent");
+                registry.insert(nid, req.path, Instant::now());
             }
-        });
+            Err(e) => {
+                warn!("Failed to emit desktop notification: {e}");
+            }
+        }
     }
 }
 
@@ -782,4 +1052,49 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        notification_action_label, PendingNotificationRegistry, NOTIF_CLOSED_GRACE,
+    };
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_notification_registry_survives_close_before_action_within_grace() {
+        let now = Instant::now();
+        let mut reg = PendingNotificationRegistry::default();
+        let shot = Path::new("/tmp/snap.png").to_path_buf();
+        reg.insert(42, shot.clone(), now);
+        reg.set_activation_token(42, "tok-abc".to_string());
+
+        // Simulate GNOME Shell emitting NotificationClosed slightly before ActionInvoked.
+        reg.mark_closed(42, now + Duration::from_millis(5));
+        let taken = reg.take_on_action(42, "default", now + Duration::from_millis(20));
+        assert_eq!(taken, Some((shot, Some("tok-abc".to_string()))));
+        assert_eq!(reg.take_on_action(42, "default", now + Duration::from_millis(30)), None);
+    }
+
+    #[test]
+    fn test_notification_registry_expires_after_grace_and_ignores_other_actions() {
+        let now = Instant::now();
+        let mut reg = PendingNotificationRegistry::default();
+        reg.insert(7, Path::new("/tmp/rec.mp4").to_path_buf(), now);
+
+        assert_eq!(reg.take_on_action(7, "dismiss", now), None);
+
+        reg.mark_closed(7, now);
+        let expired = reg.take_on_action(7, "open", now + NOTIF_CLOSED_GRACE + Duration::from_secs(1));
+        assert_eq!(expired, None);
+    }
+
+    #[test]
+    fn test_notification_action_labels_for_images_and_videos() {
+        assert_eq!(notification_action_label(Path::new("a.png")), "Open Screenshot");
+        assert_eq!(notification_action_label(Path::new("a.webp")), "Open Screenshot");
+        assert_eq!(notification_action_label(Path::new("v.mp4")), "Open Video");
+        assert_eq!(notification_action_label(Path::new("v.MKV")), "Open Video");
+    }
 }
