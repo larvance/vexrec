@@ -6,8 +6,8 @@ use vexrec_core::geometry::{Point, Rect};
 fn test_default_config() {
     let config = VexrecConfig::default();
     assert_eq!(config.recording.framerate, 60);
-    assert!(config.audio.capture_desktop);
-    assert!(config.audio.capture_microphone);
+    assert!(!config.audio.capture_desktop);
+    assert!(!config.audio.capture_microphone);
     assert!(config.recording.hardware_accel);
     assert!(!config.recording.show_recording_frame);
 }

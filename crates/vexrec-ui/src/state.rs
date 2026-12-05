@@ -301,25 +301,20 @@ pub fn compute_window_mosaic(
     out
 }
 
-/// Computes target centered destination rect for `Window Region` zoom fit inside workspace margins.
+/// Computes target centered fullscreen-fit destination rect for `Window Region` zoom with zero padding.
 pub fn compute_zoom_target_rect(
     src_w: u32,
     src_h: u32,
     screen_w: u32,
     screen_h: u32,
 ) -> Rect {
-    let margin_x = 70.0f32;
-    let margin_top = 85.0f32;
-    let margin_bottom = 115.0f32;
-    let avail_w = (screen_w as f32 - margin_x * 2.0).max(160.0);
-    let avail_h = (screen_h as f32 - margin_top - margin_bottom).max(120.0);
     let sw = src_w.max(1) as f32;
     let sh = src_h.max(1) as f32;
-    let scale = (avail_w / sw).min(avail_h / sh).clamp(0.15, 2.5);
-    let dw = (sw * scale).round().max(64.0) as u32;
-    let dh = (sh * scale).round().max(48.0) as u32;
+    let scale = (screen_w as f32 / sw).min(screen_h as f32 / sh);
+    let dw = (sw * scale).round().max(1.0) as u32;
+    let dh = (sh * scale).round().max(1.0) as u32;
     let dx = ((screen_w as i32 - dw as i32) / 2).max(0);
-    let dy = (margin_top as i32 + ((avail_h as i32 - dh as i32) / 2)).max(0);
+    let dy = ((screen_h as i32 - dh as i32) / 2).max(0);
     Rect::new(dx, dy, dw, dh)
 }
 

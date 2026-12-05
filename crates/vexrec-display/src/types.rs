@@ -72,6 +72,7 @@ pub enum DisplayEvent {
     PointerButton { role: WindowRole, button: u32, pressed: bool, x: f64, y: f64 },
     PointerLeave { role: WindowRole },
     KeyPress { role: WindowRole, key: KeyAction },
+    ModifierChanged { role: WindowRole, shift: bool },
     WindowDamaged { window_id: u64 },
     GlobalHotkey(HotkeyAction),
     SurfaceConfigured { role: WindowRole, width: u32, height: u32, scale_factor: f64 },
@@ -151,6 +152,11 @@ pub trait DisplayBackend {
     /// Owns clipboard lazily inside the running daemon (`0 ms` perceived completion).
     fn set_clipboard_image(&mut self, img: PixelImage) -> vexrec_core::Result<()>;
 
+    /// Owns UTF-8 text clipboard lazily inside the running daemon.
+    fn set_clipboard_text(&mut self, _text: &str) -> vexrec_core::Result<()> {
+        Ok(())
+    }
+
     /// Drains all pending OS events and translates them to `DisplayEvent`s cleanly without blocking.
     fn poll_events(&mut self) -> Vec<DisplayEvent>;
 
@@ -162,4 +168,22 @@ pub trait DisplayBackend {
         let _ = window_id;
         None
     }
+}
+
+/// Coalesces consecutive `PointerMotion` events for the same window role so high-rate mice
+/// never cause frame-queue lag while dragging or moving selections.
+pub fn coalesce_pointer_motions(events: Vec<DisplayEvent>) -> Vec<DisplayEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        if let DisplayEvent::PointerMotion { role, .. } = ev {
+            if let Some(DisplayEvent::PointerMotion { role: prev_role, .. }) = out.last() {
+                if *prev_role == role {
+                    *out.last_mut().unwrap() = ev;
+                    continue;
+                }
+            }
+        }
+        out.push(ev);
+    }
+    out
 }

@@ -1,4 +1,5 @@
 pub mod daemon;
+pub mod edge;
 pub mod frame;
 pub mod indicator;
 pub mod overlay;

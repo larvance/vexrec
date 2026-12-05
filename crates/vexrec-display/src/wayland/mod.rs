@@ -385,7 +385,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
     ) {
         match event {
             wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                state.shift_down = (mods_depressed & 1) != 0;
+                let next_shift = (mods_depressed & 1) != 0;
+                if next_shift != state.shift_down {
+                    state.shift_down = next_shift;
+                    state.events.push(DisplayEvent::ModifierChanged {
+                        role: WindowRole::OverlayFullscreen,
+                        shift: next_shift,
+                    });
+                }
                 state.ctrl_down = (mods_depressed & 4) != 0;
             }
             wl_keyboard::Event::Key {
@@ -1088,7 +1095,7 @@ impl DisplayBackend for WaylandDisplay {
             let _ = guard.read();
             let _ = self.event_queue.dispatch_pending(&mut self.state);
         }
-        std::mem::take(&mut self.state.events)
+        crate::types::coalesce_pointer_motions(std::mem::take(&mut self.state.events))
     }
 
     fn sync_and_wait_frame(&mut self) {

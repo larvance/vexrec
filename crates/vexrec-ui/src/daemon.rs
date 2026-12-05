@@ -214,14 +214,16 @@ impl DaemonApp {
     }
 
     fn drain_display_events(&mut self) {
+        let mut collected = Vec::new();
         loop {
             let batch = self.backend.poll_events();
             if batch.is_empty() {
                 break;
             }
-            for ev in batch {
-                self.handle_display_event(ev);
-            }
+            collected.extend(batch);
+        }
+        for ev in vexrec_display::coalesce_pointer_motions(collected) {
+            self.handle_display_event(ev);
         }
     }
 
@@ -284,6 +286,11 @@ impl DaemonApp {
                 }
                 _ => {}
             },
+            DisplayEvent::ModifierChanged { role, shift } => {
+                if role == WindowRole::OverlayFullscreen {
+                    self.overlay.on_modifier_changed(&mut *self.backend, shift);
+                }
+            }
             DisplayEvent::WindowDamaged { window_id } => {
                 self.overlay
                     .on_window_damaged(&mut *self.backend, window_id);

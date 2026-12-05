@@ -76,11 +76,12 @@ struct X11Atoms {
     incr: u32,
     image_png: u32,
     image_bmp: u32,
+    utf8_string: u32,
 }
 
 impl X11Atoms {
     fn intern_all(conn: &RustConnection<DefaultStream>) -> Result<Self> {
-        let names: [&[u8]; 28] = [
+        let names: [&[u8]; 29] = [
             b"_NET_CLIENT_LIST",
             b"_NET_WM_PID",
             b"_NET_WM_WINDOW_TYPE",
@@ -109,6 +110,7 @@ impl X11Atoms {
             b"INCR",
             b"image/png",
             b"image/bmp",
+            b"UTF8_STRING",
         ];
 
         // Pipelined atom interning: 1 RTT total for all atoms!
@@ -158,6 +160,7 @@ impl X11Atoms {
             incr: atoms[25],
             image_png: atoms[26],
             image_bmp: atoms[27],
+            utf8_string: atoms[28],
         })
     }
 }
@@ -209,11 +212,13 @@ pub struct X11Display {
     clipboard_win: u32,
     clipboard_image: Option<PixelImage>,
     clipboard_png_cache: Option<Arc<Vec<u8>>>,
+    clipboard_text: Option<String>,
     clipboard_timestamp: u32,
     incr_transfers: HashMap<(u32, u32), IncrTransfer>,
     print_keycode: Option<u8>,
     grabbed_hotkeys: bool,
     overlay_pointer_grabbed: bool,
+    overlay_shift_down: bool,
     overlay_cursor: CursorKind,
     last_button_press: Option<(u32, i16, i16)>,
     kbd_mapping: Option<(u8, u8, Vec<u32>)>, // (min_kc, syms_per_kc, keysyms)
@@ -364,11 +369,13 @@ impl X11Display {
             clipboard_win,
             clipboard_image: None,
             clipboard_png_cache: None,
+            clipboard_text: None,
             clipboard_timestamp: 0,
             incr_transfers: HashMap::new(),
             print_keycode,
             grabbed_hotkeys: false,
             overlay_pointer_grabbed: false,
+            overlay_shift_down: false,
             overlay_cursor: CursorKind::Default,
             last_button_press: None,
             kbd_mapping,
@@ -544,6 +551,7 @@ impl X11Display {
             WindowRole::OverlayFullscreen => {
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::KEY_PRESS
+                    | xproto::EventMask::KEY_RELEASE
                     | xproto::EventMask::BUTTON_PRESS
                     | xproto::EventMask::BUTTON_RELEASE
                     | xproto::EventMask::POINTER_MOTION
@@ -553,6 +561,7 @@ impl X11Display {
             WindowRole::SettingsDialog => {
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::KEY_PRESS
+                    | xproto::EventMask::KEY_RELEASE
                     | xproto::EventMask::BUTTON_PRESS
                     | xproto::EventMask::BUTTON_RELEASE
                     | xproto::EventMask::POINTER_MOTION
@@ -785,6 +794,19 @@ impl X11Display {
         }
     }
 
+    fn is_shift_keycode(&self, keycode: u8) -> bool {
+        if let Some((min_kc, per_kc, ref syms)) = self.kbd_mapping {
+            if keycode >= min_kc && per_kc > 0 {
+                let idx = (keycode - min_kc) as usize * per_kc as usize;
+                let end = (idx + per_kc as usize).min(syms.len());
+                return syms[idx..end]
+                    .iter()
+                    .any(|&sym| sym == 0xffe1 || sym == 0xffe2);
+            }
+        }
+        false
+    }
+
     fn handle_selection_request(&mut self, req: xproto::SelectionRequestEvent) {
         let prop = if req.property == x11rb::NONE {
             req.target
@@ -794,12 +816,15 @@ impl X11Display {
 
         let mut notify_prop = prop;
         if req.target == self.atoms.targets {
-            let targets = [
-                self.atoms.timestamp,
-                self.atoms.targets,
-                self.atoms.image_png,
-                self.atoms.image_bmp,
-            ];
+            let mut targets = vec![self.atoms.timestamp, self.atoms.targets];
+            if self.clipboard_text.is_some() {
+                targets.push(self.atoms.utf8_string);
+                targets.push(u32::from(xproto::AtomEnum::STRING));
+            }
+            if self.clipboard_image.is_some() {
+                targets.push(self.atoms.image_png);
+                targets.push(self.atoms.image_bmp);
+            }
             let _ = self.conn.change_property32(
                 xproto::PropMode::REPLACE,
                 req.requestor,
@@ -815,6 +840,20 @@ impl X11Display {
                 xproto::AtomEnum::INTEGER,
                 &[self.clipboard_timestamp],
             );
+        } else if req.target == self.atoms.utf8_string
+            || req.target == u32::from(xproto::AtomEnum::STRING)
+        {
+            if let Some(ref txt) = self.clipboard_text {
+                let _ = self.conn.change_property8(
+                    xproto::PropMode::REPLACE,
+                    req.requestor,
+                    prop,
+                    req.target,
+                    txt.as_bytes(),
+                );
+            } else {
+                notify_prop = x11rb::NONE;
+            }
         } else if req.target == self.atoms.image_png || req.target == self.atoms.image_bmp {
             if self.clipboard_png_cache.is_none() {
                 if let Some(ref img) = self.clipboard_image {
@@ -1673,6 +1712,19 @@ impl DisplayBackend for X11Display {
     fn set_clipboard_image(&mut self, img: PixelImage) -> Result<()> {
         self.clipboard_image = Some(img);
         self.clipboard_png_cache = None;
+        self.clipboard_text = None;
+        self.incr_transfers.clear();
+        let _ = self
+            .conn
+            .set_selection_owner(self.clipboard_win, self.atoms.clipboard, x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+        Ok(())
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.clipboard_text = Some(text.to_string());
+        self.clipboard_image = None;
+        self.clipboard_png_cache = None;
         self.incr_transfers.clear();
         let _ = self
             .conn
@@ -1712,6 +1764,13 @@ impl DisplayBackend for X11Display {
                 }
                 Event::MotionNotify(e) => {
                     if let Some(role) = self.role_by_window(e.event) {
+                        if role == WindowRole::OverlayFullscreen {
+                            let shift = (u16::from(e.state) & u16::from(xproto::KeyButMask::SHIFT)) != 0;
+                            if shift != self.overlay_shift_down {
+                                self.overlay_shift_down = shift;
+                                events.push(DisplayEvent::ModifierChanged { role, shift });
+                            }
+                        }
                         events.push(DisplayEvent::PointerMotion {
                             role,
                             x: e.event_x as f64,
@@ -1722,6 +1781,13 @@ impl DisplayBackend for X11Display {
                 Event::ButtonPress(e) => {
                     self.last_button_press = Some((e.event, e.root_x, e.root_y));
                     if let Some(role) = self.role_by_window(e.event) {
+                        if role == WindowRole::OverlayFullscreen {
+                            let shift = (u16::from(e.state) & u16::from(xproto::KeyButMask::SHIFT)) != 0;
+                            if shift != self.overlay_shift_down {
+                                self.overlay_shift_down = shift;
+                                events.push(DisplayEvent::ModifierChanged { role, shift });
+                            }
+                        }
                         events.push(DisplayEvent::PointerButton {
                             role,
                             button: e.detail as u32,
@@ -1758,8 +1824,26 @@ impl DisplayBackend for X11Display {
                             }));
                         }
                     } else if let Some(role) = self.role_by_window(e.event) {
-                        let key = self.translate_keycode(e.detail, u16::from(e.state));
-                        events.push(DisplayEvent::KeyPress { role, key });
+                        if self.is_shift_keycode(e.detail) {
+                            if role == WindowRole::OverlayFullscreen && !self.overlay_shift_down {
+                                self.overlay_shift_down = true;
+                                events.push(DisplayEvent::ModifierChanged { role, shift: true });
+                            }
+                        } else {
+                            let key = self.translate_keycode(e.detail, u16::from(e.state));
+                            events.push(DisplayEvent::KeyPress { role, key });
+                        }
+                    }
+                }
+                Event::KeyRelease(e) => {
+                    if let Some(role) = self.role_by_window(e.event) {
+                        if role == WindowRole::OverlayFullscreen
+                            && self.is_shift_keycode(e.detail)
+                            && self.overlay_shift_down
+                        {
+                            self.overlay_shift_down = false;
+                            events.push(DisplayEvent::ModifierChanged { role, shift: false });
+                        }
                     }
                 }
                 Event::ClientMessage(e) => {
@@ -1776,6 +1860,7 @@ impl DisplayBackend for X11Display {
                 Event::SelectionClear(_) => {
                     self.clipboard_image = None;
                     self.clipboard_png_cache = None;
+                    self.clipboard_text = None;
                     self.incr_transfers.clear();
                 }
                 Event::PropertyNotify(e) => {
@@ -1794,7 +1879,7 @@ impl DisplayBackend for X11Display {
                 }
             }
         }
-        events
+        crate::types::coalesce_pointer_motions(events)
     }
 
     fn sync_and_wait_frame(&mut self) {

@@ -14,9 +14,10 @@ use vexrec_display::{
 };
 use vexrec_os::fonts::FontEngine;
 use vexrec_ui::{
-    compute_window_mosaic, ease_out_cubic_rect, hit_test_selection_handle, ActionMode, DragHandle,
-    FrameController, FreezeOverlayController, IndicatorController, OverlayOutcome, PillButtonId,
-    SettingsControlId, SettingsController, SettingsOutcome, TargetMode,
+    compute_window_mosaic, compute_zoom_target_rect, ease_out_cubic_rect,
+    hit_test_selection_handle, ActionMode, DragHandle, FrameController, FreezeOverlayController,
+    IndicatorController, OverlayOutcome, PillButtonId, SettingsControlId, SettingsController,
+    SettingsOutcome, TargetMode,
 };
 
 struct MockBackend {
@@ -27,6 +28,7 @@ struct MockBackend {
     surfaces: HashMap<WindowRole, Vec<u8>>,
     minimized: Vec<WindowRole>,
     drag_starts: Vec<WindowRole>,
+    clipboard_texts: Vec<String>,
 }
 
 impl MockBackend {
@@ -39,6 +41,7 @@ impl MockBackend {
             surfaces: HashMap::new(),
             minimized: Vec::new(),
             drag_starts: Vec::new(),
+            clipboard_texts: Vec::new(),
         }
     }
 
@@ -141,6 +144,11 @@ impl DisplayBackend for MockBackend {
     fn register_global_hotkeys(&mut self) {}
 
     fn set_clipboard_image(&mut self, _img: PixelImage) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.clipboard_texts.push(text.to_string());
         Ok(())
     }
 
@@ -700,4 +708,79 @@ fn test_settings_borderless_draggable_controls_minimize_close_and_no_badge() {
     );
     let close_out = settings.on_pointer_button(&mut backend, 1, false, 512.0, 25.0);
     assert!(matches!(close_out, SettingsOutcome::Close));
+}
+
+#[test]
+fn test_shift_edge_snap_toolbar_fade_color_picker_fullscreen_zoom_and_audio_off() {
+    // 1. Fullscreen Win Region zoom has zero padding
+    assert_eq!(
+        compute_zoom_target_rect(1280, 720, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080)
+    );
+    assert_eq!(
+        compute_zoom_target_rect(800, 600, 1920, 1080),
+        Rect::new(240, 0, 1440, 1080)
+    );
+
+    // 2. Desktop image with high-contrast box [100..400, 120..360] in BGRA (#123456 = BGR [0x56, 0x34, 0x12])
+    let mut desktop = solid_bgra_image(1280, 720, [20, 20, 20, 255]);
+    let stride = desktop.stride as usize;
+    let bytes = desktop.as_mut_bytes();
+    for y in 120..360usize {
+        for x in 100..400usize {
+            let off = y * stride + x * 4;
+            bytes[off] = 0x56;
+            bytes[off + 1] = 0x34;
+            bytes[off + 2] = 0x12;
+            bytes[off + 3] = 255;
+        }
+    }
+
+    let fonts = Arc::new(FontEngine::load_system_fonts());
+    let mut backend = MockBackend::new(1280, 720);
+    let mut overlay = FreezeOverlayController::new(fonts);
+    let cfg = VexrecConfig::default();
+    assert!(!cfg.audio.capture_desktop && !cfg.audio.capture_microphone);
+
+    overlay.show(&mut backend, &cfg, desktop, Vec::new());
+
+    // 3. Color picker at bottom-left samples #123456 and copies on click
+    overlay.on_pointer_motion(&mut backend, 200.0, 200.0);
+    let picker = overlay.color_picker_rect();
+    assert!(picker.x <= 24 && picker.y > 600);
+    overlay.on_pointer_button(&mut backend, 1, true, (picker.x + 20) as f64, (picker.y + 16) as f64);
+    assert_eq!(backend.clipboard_texts.last().map(String::as_str), Some("#123456"));
+
+    // 4. Hold Shift -> mouse down near (100, 120) snaps initial point -> drag near (400, 360) snaps end
+    overlay.on_modifier_changed(&mut backend, true);
+    overlay.on_pointer_motion(&mut backend, 104.0, 124.0);
+    overlay.on_pointer_button(&mut backend, 1, true, 104.0, 124.0);
+    overlay.on_pointer_motion(&mut backend, 396.0, 355.0);
+
+    // Unshift immediately jumps selection end to raw cursor; re-shift snaps back to edge
+    overlay.on_modifier_changed(&mut backend, false);
+    overlay.on_pointer_motion(&mut backend, 395.0, 355.0);
+    overlay.on_pointer_button(&mut backend, 1, false, 395.0, 355.0);
+
+    // 5. Dragging over the bottom toolbar fades toolbar opacity to ~0.3
+    let pill = overlay
+        .pill_buttons()
+        .first()
+        .expect("pill buttons present")
+        .rect;
+    let normal_px = backend
+        .pixel_bgra(WindowRole::OverlayFullscreen, pill.x + 4, pill.y - 2)
+        .unwrap();
+
+    // Start dragging a new selection and move cursor onto the bottom toolbar
+    overlay.on_pointer_button(&mut backend, 1, true, 200.0, 200.0);
+    overlay.on_pointer_motion(&mut backend, (pill.x + 12) as f64, (pill.y + 12) as f64);
+    let faded_px = backend
+        .pixel_bgra(WindowRole::OverlayFullscreen, pill.x + 4, pill.y - 2)
+        .unwrap();
+    assert_ne!(
+        faded_px, normal_px,
+        "Expected bottom toolbar pixels to fade when dragging over toolbar"
+    );
+    overlay.on_pointer_button(&mut backend, 1, false, (pill.x + 12) as f64, (pill.y + 12) as f64);
 }

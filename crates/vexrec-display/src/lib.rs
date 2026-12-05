@@ -3,8 +3,8 @@ pub mod wayland;
 pub mod x11;
 
 pub use types::{
-    ClientWindowInfo, CursorKind, DisplayBackend, DisplayEvent, DmaBufHandle, HotkeyAction,
-    KeyAction, MonitorInfo, SessionKind, WindowRole,
+    coalesce_pointer_motions, ClientWindowInfo, CursorKind, DisplayBackend, DisplayEvent,
+    DmaBufHandle, HotkeyAction, KeyAction, MonitorInfo, SessionKind, WindowRole,
 };
 pub use x11::{sanitize_display_env, X11Display};
 pub use wayland::{detect_wayland_session_kind, WaylandDisplay};

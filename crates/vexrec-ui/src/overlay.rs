@@ -7,6 +7,7 @@ use vexrec_display::{ClientWindowInfo, CursorKind, DisplayBackend, KeyAction, Wi
 use vexrec_os::fonts::{FontEngine, FontRole};
 use vexrec_render::SurfaceCanvas;
 
+use crate::edge::{sample_pixel_rgb, EdgeMap};
 use crate::state::{
     apply_drag_delta, compute_window_mosaic, compute_zoom_target_rect, ease_out_cubic_rect,
     extract_window_crop_or_fallback, hit_test_selection_handle, ActionMode, DragHandle,
@@ -14,6 +15,7 @@ use crate::state::{
 };
 
 pub const ZOOM_DURATION_MS: u64 = 220;
+const EDGE_SNAP_RADIUS: i32 = 22;
 
 #[derive(Debug)]
 pub enum OverlayOutcome {
@@ -35,8 +37,15 @@ pub struct FreezeOverlayController {
     mic_enabled: bool,
     audio_enabled: bool,
     desktop: Option<PixelImage>,
+    edge_map: Option<EdgeMap>,
+    zoom_edge_map: Option<(usize, EdgeMap)>,
     selection: Option<Rect>,
     drag_anchor: Option<SelectionAnchor>,
+    shift_down: bool,
+    cursor_pos: Point,
+    snap_dot: Option<Point>,
+    hovered_rgb: [u8; 3],
+    copied_until: Option<Instant>,
     cards: Vec<WindowCardLayout>,
     hovered_card: Option<usize>,
     zoomed_card: Option<usize>,
@@ -60,10 +69,17 @@ impl FreezeOverlayController {
             action_mode: ActionMode::Screenshot,
             target_mode: TargetMode::Selection,
             mic_enabled: false,
-            audio_enabled: true,
+            audio_enabled: false,
             desktop: None,
+            edge_map: None,
+            zoom_edge_map: None,
             selection: None,
             drag_anchor: None,
+            shift_down: false,
+            cursor_pos: Point::new(-1, -1),
+            snap_dot: None,
+            hovered_rgb: [24, 24, 27],
+            copied_until: None,
             cards: Vec::new(),
             hovered_card: None,
             zoomed_card: None,
@@ -142,6 +158,12 @@ impl FreezeOverlayController {
             }
         });
         self.drag_anchor = None;
+        self.edge_map = None;
+        self.zoom_edge_map = None;
+        self.shift_down = false;
+        self.snap_dot = None;
+        self.copied_until = None;
+        self.cursor_pos = Point::new(-1, -1);
         self.cards = compute_window_mosaic(&windows, self.screen_w, self.screen_h);
         self.hovered_card = None;
         self.zoomed_card = None;
@@ -177,6 +199,11 @@ impl FreezeOverlayController {
         self.visible = false;
         self.action_mode = ActionMode::Screenshot;
         self.drag_anchor = None;
+        self.edge_map = None;
+        self.zoom_edge_map = None;
+        self.shift_down = false;
+        self.snap_dot = None;
+        self.copied_until = None;
         self.zoom_start = None;
         self.zoomed_card = None;
         self.zoom_selection = None;
@@ -310,6 +337,10 @@ impl FreezeOverlayController {
                     OverlayOutcome::None
                 }
             }
+            KeyAction::Char('c' | 'C') => {
+                self.copy_hovered_color(backend);
+                OverlayOutcome::None
+            }
             KeyAction::Num(n) => {
                 let next = match n {
                     1 => TargetMode::Selection,
@@ -327,40 +358,278 @@ impl FreezeOverlayController {
         }
     }
 
+    pub fn on_modifier_changed(&mut self, backend: &mut dyn DisplayBackend, shift: bool) {
+        if !self.visible || self.shift_down == shift {
+            return;
+        }
+        self.shift_down = shift;
+
+        if self.drag_anchor.is_some() {
+            let cx = self.cursor_pos.x as f64;
+            let cy = self.cursor_pos.y as f64;
+            self.apply_drag_at(backend, cx, cy);
+            return;
+        }
+
+        if self.supports_edge_snap() {
+            let old_dot = self.snap_dot;
+            let next_dot = if self.shift_down
+                && self.hovered_btn.is_none()
+                && !self.color_picker_rect().contains(self.cursor_pos)
+            {
+                self.snap_edge_point(self.cursor_pos.x, self.cursor_pos.y)
+            } else {
+                None
+            };
+            self.snap_dot = next_dot;
+            if let Some(dirty) = Self::union_dot_dirty(old_dot, next_dot) {
+                self.present_dirty(backend, Some(dirty));
+            }
+        }
+    }
+
+    fn supports_edge_snap(&self) -> bool {
+        self.target_mode == TargetMode::Selection
+            || (self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some())
+    }
+
+    fn union_dot_dirty(a: Option<Point>, b: Option<Point>) -> Option<Rect> {
+        let to_rect = |p: Point| Rect::new(p.x - 14, p.y - 14, 28, 28);
+        match (a, b) {
+            (Some(p1), Some(p2)) => Some(to_rect(p1).union(to_rect(p2))),
+            (Some(p1), None) => Some(to_rect(p1)),
+            (None, Some(p2)) => Some(to_rect(p2)),
+            (None, None) => None,
+        }
+    }
+
+    fn ensure_edge_map(&mut self) {
+        if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            let idx = self.zoomed_card.unwrap();
+            let already = self
+                .zoom_edge_map
+                .as_ref()
+                .map(|(i, _)| *i == idx)
+                .unwrap_or(false);
+            if !already {
+                if let Some(card) = self.cards.get(idx) {
+                    if let Some(ref preview) = card.window.preview {
+                        self.zoom_edge_map = Some((idx, EdgeMap::from_image(preview)));
+                        return;
+                    }
+                    if let Some(ref desktop) = self.desktop {
+                        let r = card.window.rect;
+                        if let Some(cropped) = desktop.crop_rect(
+                            r.x.max(0) as u32,
+                            r.y.max(0) as u32,
+                            r.width,
+                            r.height,
+                        ) {
+                            self.zoom_edge_map = Some((idx, EdgeMap::from_image(&cropped)));
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.edge_map.is_none() {
+            if let Some(ref desktop) = self.desktop {
+                self.edge_map = Some(EdgeMap::from_image(desktop));
+            }
+        }
+    }
+
+    fn snap_edge_point(&mut self, px: i32, py: i32) -> Option<Point> {
+        self.ensure_edge_map();
+        if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            let z = self.zoom_to;
+            let (_, ref map) = self.zoom_edge_map.as_ref()?;
+            if z.width == 0 || z.height == 0 || map.width == 0 || map.height == 0 {
+                return None;
+            }
+            let lx = (((px - z.x) as f64) * map.width as f64 / z.width as f64).round() as i32;
+            let ly = (((py - z.y) as f64) * map.height as f64 / z.height as f64).round() as i32;
+            let r = (EDGE_SNAP_RADIUS as f64 * map.width as f64 / z.width as f64).round().max(8.0) as i32;
+            let pt = map.snap_point(lx, ly, r)?;
+            let sx = z.x + ((pt.x as f64) * z.width as f64 / map.width as f64).round() as i32;
+            let sy = z.y + ((pt.y as f64) * z.height as f64 / map.height as f64).round() as i32;
+            return Some(Point::new(sx, sy));
+        }
+        self.edge_map
+            .as_ref()
+            .and_then(|m| m.snap_point(px, py, EDGE_SNAP_RADIUS))
+    }
+
+    fn snap_edge_horizontal(&mut self, px: i32, py: i32) -> Option<i32> {
+        self.ensure_edge_map();
+        if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            let z = self.zoom_to;
+            let (_, ref map) = self.zoom_edge_map.as_ref()?;
+            if z.width == 0 || z.height == 0 || map.width == 0 || map.height == 0 {
+                return None;
+            }
+            let lx = (((px - z.x) as f64) * map.width as f64 / z.width as f64).round() as i32;
+            let ly = (((py - z.y) as f64) * map.height as f64 / z.height as f64).round() as i32;
+            let r = (EDGE_SNAP_RADIUS as f64 * map.height as f64 / z.height as f64).round().max(8.0) as i32;
+            let sy = map.snap_horizontal_edge(lx, ly, r)?;
+            return Some(z.y + ((sy as f64) * z.height as f64 / map.height as f64).round() as i32);
+        }
+        self.edge_map
+            .as_ref()
+            .and_then(|m| m.snap_horizontal_edge(px, py, EDGE_SNAP_RADIUS))
+    }
+
+    fn snap_edge_vertical(&mut self, px: i32, py: i32) -> Option<i32> {
+        self.ensure_edge_map();
+        if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            let z = self.zoom_to;
+            let (_, ref map) = self.zoom_edge_map.as_ref()?;
+            if z.width == 0 || z.height == 0 || map.width == 0 || map.height == 0 {
+                return None;
+            }
+            let lx = (((px - z.x) as f64) * map.width as f64 / z.width as f64).round() as i32;
+            let ly = (((py - z.y) as f64) * map.height as f64 / z.height as f64).round() as i32;
+            let r = (EDGE_SNAP_RADIUS as f64 * map.width as f64 / z.width as f64).round().max(8.0) as i32;
+            let sx = map.snap_vertical_edge(lx, ly, r)?;
+            return Some(z.x + ((sx as f64) * z.width as f64 / map.width as f64).round() as i32);
+        }
+        self.edge_map
+            .as_ref()
+            .and_then(|m| m.snap_vertical_edge(px, py, EDGE_SNAP_RADIUS))
+    }
+
+    fn resolve_drag_snap(&mut self, handle: DragHandle, x: f64, y: f64) -> (f64, f64, Option<Point>) {
+        if !self.shift_down {
+            return (x, y, None);
+        }
+        let px = x.round() as i32;
+        let py = y.round() as i32;
+        match handle {
+            DragHandle::Creating
+            | DragHandle::TopLeft
+            | DragHandle::TopRight
+            | DragHandle::BottomLeft
+            | DragHandle::BottomRight => {
+                if let Some(pt) = self.snap_edge_point(px, py) {
+                    (pt.x as f64, pt.y as f64, Some(pt))
+                } else {
+                    (x, y, None)
+                }
+            }
+            DragHandle::Top | DragHandle::Bottom => {
+                if let Some(sy) = self.snap_edge_horizontal(px, py) {
+                    (x, sy as f64, Some(Point::new(px, sy)))
+                } else {
+                    (x, y, None)
+                }
+            }
+            DragHandle::Left | DragHandle::Right => {
+                if let Some(sx) = self.snap_edge_vertical(px, py) {
+                    (sx as f64, y, Some(Point::new(sx, py)))
+                } else {
+                    (x, y, None)
+                }
+            }
+            DragHandle::Body | DragHandle::None => (x, y, None),
+        }
+    }
+
+    pub fn color_picker_rect(&self) -> Rect {
+        Rect::new(16, (self.screen_h as i32 - 32 - 38).max(12), 132, 36)
+    }
+
+    fn is_pill_faded(&self) -> bool {
+        self.drag_anchor.is_some() && self.pill_rect.contains(self.cursor_pos)
+    }
+
+    fn is_picker_faded(&self) -> bool {
+        self.drag_anchor.is_some() && self.color_picker_rect().contains(self.cursor_pos)
+    }
+
+    fn copy_hovered_color(&mut self, backend: &mut dyn DisplayBackend) {
+        let [r, g, b] = self.hovered_rgb;
+        let hex = format!("#{r:02X}{g:02X}{b:02X}");
+        let _ = backend.set_clipboard_text(&hex);
+        self.copied_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.present_dirty(backend, Some(self.color_picker_rect().outset(8)));
+    }
+
+    fn update_hovered_rgb(&mut self, px: i32, py: i32) -> bool {
+        let next = self
+            .desktop
+            .as_ref()
+            .and_then(|img| sample_pixel_rgb(img, px, py))
+            .unwrap_or(self.hovered_rgb);
+        let changed = next != self.hovered_rgb;
+        self.hovered_rgb = next;
+        changed
+    }
+
+    fn apply_drag_at(&mut self, backend: &mut dyn DisplayBackend, x: f64, y: f64) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        let was_pill_faded = self.is_pill_faded();
+        let was_picker_faded = self.is_picker_faded();
+        let px = x.round() as i32;
+        let py = y.round() as i32;
+        self.cursor_pos = Point::new(px, py);
+        let rgb_changed = self.update_hovered_rgb(px, py);
+
+        let bounds = if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            self.zoom_to
+        } else {
+            Rect::new(0, 0, self.screen_w, self.screen_h)
+        };
+
+        let (eff_x, eff_y, next_dot) = self.resolve_drag_snap(anchor.handle, x, y);
+        let old_dot = self.snap_dot;
+        self.snap_dot = next_dot;
+
+        let new_rect = apply_drag_delta(&anchor, eff_x, eff_y, bounds);
+        let old_opt = if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
+            self.zoom_selection.replace(new_rect)
+        } else {
+            self.selection.replace(new_rect)
+        };
+
+        let mut dirty = match old_opt {
+            Some(old) => old.union(new_rect).outset(64),
+            None => new_rect.outset(64),
+        };
+        if let Some(dot_dirty) = Self::union_dot_dirty(old_dot, next_dot) {
+            dirty = dirty.union(dot_dirty);
+        }
+        if was_pill_faded != self.is_pill_faded() {
+            dirty = dirty.union(self.pill_rect.outset(16));
+        }
+        if rgb_changed || was_picker_faded != self.is_picker_faded() {
+            dirty = dirty.union(self.color_picker_rect().outset(8));
+        }
+
+        self.present_dirty(backend, Some(dirty));
+        self.update_cursor(backend, x, y);
+    }
+
     pub fn on_pointer_motion(&mut self, backend: &mut dyn DisplayBackend, x: f64, y: f64) {
         if !self.visible {
             return;
         }
 
-        if let Some(ref anchor) = self.drag_anchor {
-            let bounds = if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
-                self.zoom_to
-            } else {
-                Rect::new(0, 0, self.screen_w, self.screen_h)
-            };
-            let new_rect = apply_drag_delta(anchor, x, y, bounds);
-
-            let old_opt = if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
-                let prev = self.zoom_selection.replace(new_rect);
-                prev
-            } else {
-                let prev = self.selection.replace(new_rect);
-                prev
-            };
-
-            let dirty = match old_opt {
-                Some(old) => old.union(new_rect).outset(64),
-                None => new_rect.outset(64),
-            };
-            self.present_dirty(backend, Some(dirty));
-            self.update_cursor(backend, x, y);
+        if self.drag_anchor.is_some() {
+            self.apply_drag_at(backend, x, y);
             return;
         }
 
         let old_btn = self.hovered_btn;
         let old_card = self.hovered_card;
+        let old_dot = self.snap_dot;
         let px = x.round() as i32;
         let py = y.round() as i32;
+        self.cursor_pos = Point::new(px, py);
+        let rgb_changed = self.update_hovered_rgb(px, py);
 
         self.hovered_btn = self
             .pill_buttons
@@ -380,28 +649,49 @@ impl FreezeOverlayController {
             None
         };
 
+        self.snap_dot = if self.shift_down
+            && self.supports_edge_snap()
+            && self.hovered_btn.is_none()
+            && !self.color_picker_rect().contains(self.cursor_pos)
+        {
+            self.snap_edge_point(px, py)
+        } else {
+            None
+        };
+
+        let mut dirty: Option<Rect> = None;
+        let mut merge = |r: Rect| {
+            dirty = Some(match dirty {
+                Some(d) => d.union(r),
+                None => r,
+            });
+        };
+
         if old_btn != self.hovered_btn {
-            self.present_dirty(backend, Some(self.pill_rect.outset(16)));
+            merge(self.pill_rect.outset(16));
         }
         if old_card != self.hovered_card {
-            let mut dirty = None;
             if let Some(i) = old_card {
                 if let Some(c) = self.cards.get(i) {
-                    dirty = Some(c.card_rect.outset(12));
+                    merge(c.card_rect.outset(12));
                 }
             }
             if let Some(i) = self.hovered_card {
                 if let Some(c) = self.cards.get(i) {
-                    let r = c.card_rect.outset(12);
-                    dirty = Some(match dirty {
-                        Some(d) => d.union(r),
-                        None => r,
-                    });
+                    merge(c.card_rect.outset(12));
                 }
             }
-            if let Some(d) = dirty {
-                self.present_dirty(backend, Some(d));
+        }
+        if old_dot != self.snap_dot {
+            if let Some(d) = Self::union_dot_dirty(old_dot, self.snap_dot) {
+                merge(d);
             }
+        }
+        if rgb_changed {
+            merge(self.color_picker_rect().outset(8));
+        }
+        if let Some(d) = dirty {
+            self.present_dirty(backend, Some(d));
         }
 
         self.update_cursor(backend, x, y);
@@ -427,6 +717,7 @@ impl FreezeOverlayController {
 
         let px = x.round() as i32;
         let py = y.round() as i32;
+        self.cursor_pos = Point::new(px, py);
 
         if pressed {
             // Check pill clicks first
@@ -437,6 +728,15 @@ impl FreezeOverlayController {
                 .map(|b| b.id)
             {
                 return self.handle_pill_click(backend, btn);
+            }
+
+            // Bottom-left color picker click-to-copy (when not in mosaic card grid)
+            if self.target_mode != TargetMode::Window
+                && !(self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_none())
+                && self.color_picker_rect().contains(Point::new(px, py))
+            {
+                self.copy_hovered_color(backend);
+                return OverlayOutcome::None;
             }
 
             // Overview mosaic clicks
@@ -476,6 +776,7 @@ impl FreezeOverlayController {
                     self.zoom_to = compute_zoom_target_rect(src_w, src_h, self.screen_w, self.screen_h);
                     self.zoom_start = Some(Instant::now());
                     self.zoomed_card = Some(card_idx);
+                    self.zoom_edge_map = None;
                     self.zoom_selection = None;
                     self.hovered_card = None;
                     self.present_dirty(backend, None);
@@ -512,12 +813,17 @@ impl FreezeOverlayController {
                     orig_rect: active_opt.unwrap_or_default(),
                 });
             } else if bounds.contains(Point::new(px, py)) {
-                let start_r = Rect::new(px, py, 1, 1);
+                let start_pt = if self.shift_down {
+                    self.snap_edge_point(px, py).unwrap_or(Point::new(px, py))
+                } else {
+                    Point::new(px, py)
+                };
+                let start_r = Rect::new(start_pt.x, start_pt.y, 1, 1);
                 if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
                     let prev = self.zoom_selection.replace(start_r);
                     self.drag_anchor = Some(SelectionAnchor {
                         handle: DragHandle::Creating,
-                        start_pointer: Point::new(px, py),
+                        start_pointer: start_pt,
                         orig_rect: start_r,
                     });
                     if let Some(p) = prev {
@@ -527,7 +833,7 @@ impl FreezeOverlayController {
                     let prev = self.selection.replace(start_r);
                     self.drag_anchor = Some(SelectionAnchor {
                         handle: DragHandle::Creating,
-                        start_pointer: Point::new(px, py),
+                        start_pointer: start_pt,
                         orig_rect: start_r,
                     });
                     if let Some(p) = prev {
@@ -540,7 +846,16 @@ impl FreezeOverlayController {
         }
 
         // Release left mouse button
+        let was_pill_faded = self.is_pill_faded();
+        let was_picker_faded = self.is_picker_faded();
         if let Some(anchor) = self.drag_anchor.take() {
+            let mut dirty: Option<Rect> = None;
+            let mut merge = |r: Rect| {
+                dirty = Some(match dirty {
+                    Some(d) => d.union(r),
+                    None => r,
+                });
+            };
             if anchor.handle == DragHandle::Creating {
                 let active = if self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_some() {
                     self.zoom_selection
@@ -554,9 +869,23 @@ impl FreezeOverlayController {
                         } else {
                             self.selection = None;
                         }
-                        self.present_dirty(backend, Some(r.outset(64)));
+                        merge(r.outset(64));
                     }
                 }
+            }
+            if was_pill_faded {
+                merge(self.pill_rect.outset(16));
+            }
+            if was_picker_faded {
+                merge(self.color_picker_rect().outset(8));
+            }
+            if !self.shift_down {
+                if let Some(d) = Self::union_dot_dirty(self.snap_dot.take(), None) {
+                    merge(d);
+                }
+            }
+            if let Some(d) = dirty {
+                self.present_dirty(backend, Some(d));
             }
             self.update_cursor(backend, x, y);
         }
@@ -995,6 +1324,8 @@ impl FreezeOverlayController {
             }
         }
 
+        self.draw_snap_dot(clip);
+        self.draw_color_picker(clip);
         self.draw_pill(clip);
         self.desktop = Some(desktop);
     }
@@ -1214,28 +1545,20 @@ impl FreezeOverlayController {
         } else {
             self.zoom_to
         };
+        let radius = if anim_t >= 1.0 { 0.0 } else { 10.0 * (1.0 - anim_t) };
 
-        let title = format!("Drag to select a region inside \"{}\"  (Esc to back)", card.window.title);
-        let (hw, _) = self.canvas.measure_text(FontRole::Sans, 13.0, &title);
-        self.canvas.draw_text(
-            FontRole::Sans,
-            13.0,
-            ((self.screen_w as i32 - hw) / 2).max(16),
-            48,
-            &title,
-            [244, 244, 245, 255],
-        );
-
-        self.canvas.draw_shadow_rounded_rect(
-            draw_rect.x as f32,
-            draw_rect.y as f32,
-            draw_rect.width as f32,
-            draw_rect.height as f32,
-            10.0,
-            16.0,
-            135,
-            clip,
-        );
+        if anim_t < 1.0 {
+            self.canvas.draw_shadow_rounded_rect(
+                draw_rect.x as f32,
+                draw_rect.y as f32,
+                draw_rect.width as f32,
+                draw_rect.height as f32,
+                radius,
+                16.0,
+                135,
+                clip,
+            );
+        }
 
         let src_img = card.window.preview.as_ref().or_else(|| {
             let wr = card.window.rect.clamp_bounds(self.screen_w, self.screen_h);
@@ -1249,7 +1572,7 @@ impl FreezeOverlayController {
                 draw_rect.y as f32,
                 draw_rect.width as f32,
                 draw_rect.height as f32,
-                10.0,
+                radius,
                 255,
                 clip,
             );
@@ -1265,22 +1588,24 @@ impl FreezeOverlayController {
                 draw_rect.y as f32,
                 draw_rect.width as f32,
                 draw_rect.height as f32,
-                10.0,
+                radius,
                 255,
                 clip,
             );
         }
 
-        self.canvas.stroke_rounded_rect(
-            draw_rect.x as f32,
-            draw_rect.y as f32,
-            draw_rect.width as f32,
-            draw_rect.height as f32,
-            10.0,
-            1.5,
-            [255, 255, 255, 48],
-            clip,
-        );
+        if anim_t < 1.0 {
+            self.canvas.stroke_rounded_rect(
+                draw_rect.x as f32,
+                draw_rect.y as f32,
+                draw_rect.width as f32,
+                draw_rect.height as f32,
+                radius,
+                1.5,
+                [255, 255, 255, 48],
+                clip,
+            );
+        }
 
         if anim_t >= 1.0 {
             if let Some(sel) = self.zoom_selection.filter(|r| r.width >= 2 && r.height >= 2) {
@@ -1305,12 +1630,109 @@ impl FreezeOverlayController {
         }
     }
 
+    fn draw_snap_dot(&mut self, clip: Option<Rect>) {
+        let Some(pt) = self.snap_dot else {
+            return;
+        };
+        if !self.supports_edge_snap() {
+            return;
+        }
+        let dot_box = Rect::new(pt.x - 10, pt.y - 10, 20, 20);
+        if let Some(c) = clip {
+            if !rects_intersect(c, dot_box) {
+                return;
+            }
+        }
+        let fx = pt.x as f32;
+        let fy = pt.y as f32;
+        self.canvas.fill_circle(fx, fy, 6.0, [9, 9, 11, 210], clip);
+        self.canvas.fill_circle(fx, fy, 4.5, [99, 102, 241, 255], clip);
+        self.canvas.fill_circle(fx, fy, 2.0, [255, 255, 255, 255], clip);
+    }
+
+    fn draw_color_picker(&mut self, clip: Option<Rect>) {
+        if self.target_mode == TargetMode::Window
+            || (self.target_mode == TargetMode::WindowRegion && self.zoomed_card.is_none())
+        {
+            return;
+        }
+        let r = self.color_picker_rect();
+        if let Some(c) = clip {
+            if !rects_intersect(c, r.outset(8)) {
+                return;
+            }
+        }
+        let opacity = if self.is_picker_faded() { 0.3 } else { 1.0 };
+        let sa = |a: u8| -> u8 { ((a as f32) * opacity).round().clamp(0.0, 255.0) as u8 };
+
+        self.canvas.fill_rounded_rect(
+            r.x as f32,
+            r.y as f32,
+            r.width as f32,
+            r.height as f32,
+            12.0,
+            [24, 24, 27, sa(235)],
+            clip,
+        );
+        self.canvas.stroke_rounded_rect(
+            r.x as f32,
+            r.y as f32,
+            r.width as f32,
+            r.height as f32,
+            12.0,
+            1.0,
+            [255, 255, 255, sa(31)],
+            clip,
+        );
+
+        let [cr, cg, cb] = self.hovered_rgb;
+        self.canvas.fill_rounded_rect(
+            (r.x + 9) as f32,
+            (r.y + 9) as f32,
+            18.0,
+            18.0,
+            5.0,
+            [cr, cg, cb, sa(255)],
+            clip,
+        );
+        self.canvas.stroke_rounded_rect(
+            (r.x + 9) as f32,
+            (r.y + 9) as f32,
+            18.0,
+            18.0,
+            5.0,
+            1.0,
+            [255, 255, 255, sa(75)],
+            clip,
+        );
+
+        let copied = self
+            .copied_until
+            .map(|u| Instant::now() < u)
+            .unwrap_or(false);
+        let label = if copied {
+            "Copied!".to_string()
+        } else {
+            format!("#{cr:02X}{cg:02X}{cb:02X}")
+        };
+        let fg = if copied {
+            [134, 239, 172, sa(255)]
+        } else {
+            [244, 244, 245, sa(255)]
+        };
+        self.canvas
+            .draw_text(FontRole::Mono, 12.5, r.x + 35, r.y + 22, &label, fg);
+    }
+
     fn draw_pill(&mut self, clip: Option<Rect>) {
         if let Some(c) = clip {
             if !rects_intersect(c, self.pill_rect.outset(16)) {
                 return;
             }
         }
+
+        let opacity = if self.is_pill_faded() { 0.3 } else { 1.0 };
+        let sa = |a: u8| -> u8 { ((a as f32) * opacity).round().clamp(0.0, 255.0) as u8 };
 
         let p = self.pill_rect;
         self.canvas.draw_shadow_rounded_rect(
@@ -1320,7 +1742,7 @@ impl FreezeOverlayController {
             p.height as f32,
             20.0,
             14.0,
-            115,
+            sa(115),
             clip,
         );
         self.canvas.fill_rounded_rect(
@@ -1329,7 +1751,7 @@ impl FreezeOverlayController {
             p.width as f32,
             p.height as f32,
             20.0,
-            [24, 24, 27, 242],
+            [24, 24, 27, sa(242)],
             clip,
         );
         self.canvas.stroke_rounded_rect(
@@ -1339,7 +1761,7 @@ impl FreezeOverlayController {
             p.height as f32,
             20.0,
             1.0,
-            [255, 255, 255, 31],
+            [255, 255, 255, sa(31)],
             clip,
         );
 
@@ -1379,7 +1801,7 @@ impl FreezeOverlayController {
                 PillButtonId::Cancel => "Cancel",
             };
 
-            let (bg, fg) = match b.id {
+            let (mut bg, mut fg) = match b.id {
                 PillButtonId::DoneOrRecord => {
                     if self.action_mode == ActionMode::Record {
                         (
@@ -1428,6 +1850,8 @@ impl FreezeOverlayController {
                     }
                 }
             };
+            bg[3] = sa(bg[3]);
+            fg[3] = sa(fg[3]);
 
             if bg[3] > 0 {
                 self.canvas.fill_rounded_rect(
@@ -1462,7 +1886,7 @@ impl FreezeOverlayController {
                     p.y + 11,
                     1,
                     (p.height as i32 - 22).max(4) as u32,
-                    [255, 255, 255, 32],
+                    [255, 255, 255, sa(32)],
                     clip,
                 );
             }

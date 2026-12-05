@@ -160,8 +160,8 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            capture_desktop: true,
-            capture_microphone: true,
+            capture_desktop: false,
+            capture_microphone: false,
             desktop_device: None,
             microphone_device: None,
             codec: AudioCodec::Auto,
