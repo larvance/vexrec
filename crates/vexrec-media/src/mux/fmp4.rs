@@ -72,14 +72,12 @@ impl BoxCursor {
 }
 
 struct QueuedVideoSample {
-    pts_90k: u64,
     duration_90k: u32,
     is_keyframe: bool,
     payload: Vec<u8>,
 }
 
 struct QueuedAudioSample {
-    pts_48k: u64,
     duration_48k: u32,
     payload: Vec<u8>,
 }
@@ -90,7 +88,8 @@ struct FragIndexEntry {
 }
 
 /// Pure-Rust streaming Fragmented MP4 (`fMP4`) muxer emitting crash-safe `moof + mdat` segments
-/// aligned on keyframes and appending `mfra` random access index on finish.
+/// aligned on keyframes, appending `mfra` random access index, and patching exact finalized
+/// `mvhd` / `tkhd` / `mdhd` / `mehd` durations on finish for universal player compatibility.
 pub struct FragmentedMp4Muxer<W: Write + Seek> {
     writer: BufWriter<W>,
     width: u32,
@@ -106,12 +105,18 @@ pub struct FragmentedMp4Muxer<W: Write + Seek> {
     seq_number: u32,
     video_base_decode_90k: u64,
     audio_base_decode_48k: u64,
+    video_pts_origin_90k: Option<u64>,
     last_video_pts_90k: Option<u64>,
-    last_audio_pts_48k: Option<u64>,
     video_queue: Vec<QueuedVideoSample>,
     audio_queue: Vec<QueuedAudioSample>,
     frag_entries: Vec<FragIndexEntry>,
     bytes_written: u64,
+    mvhd_dur_pos: Option<u64>,
+    video_tkhd_dur_pos: Option<u64>,
+    video_mdhd_dur_pos: Option<u64>,
+    audio_tkhd_dur_pos: Option<u64>,
+    audio_mdhd_dur_pos: Option<u64>,
+    mehd_dur_pos: Option<u64>,
 }
 
 impl<W: Write + Seek> FragmentedMp4Muxer<W> {
@@ -140,12 +145,18 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             seq_number: 1,
             video_base_decode_90k: 0,
             audio_base_decode_48k: 0,
+            video_pts_origin_90k: None,
             last_video_pts_90k: None,
-            last_audio_pts_48k: None,
             video_queue: Vec::with_capacity(120),
             audio_queue: Vec::with_capacity(120),
             frag_entries: Vec::new(),
             bytes_written: 0,
+            mvhd_dur_pos: None,
+            video_tkhd_dur_pos: None,
+            video_mdhd_dur_pos: None,
+            audio_tkhd_dur_pos: None,
+            audio_mdhd_dur_pos: None,
+            mehd_dur_pos: None,
         };
         s.write_ftyp()?;
         Ok(s)
@@ -193,6 +204,7 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             .ok_or_else(|| VexrecError::Muxer("Missing H.264 PPS before moov emit".into()))?;
         let avcc = build_avcc_record(sps, pps);
 
+        let moov_file_base = self.bytes_written;
         let mut c = BoxCursor::new();
         let moov = c.begin(b"moov");
 
@@ -200,8 +212,9 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         let mvhd = c.begin_full(b"mvhd", 0, 0);
         c.push_u32(0); // creation_time
         c.push_u32(0); // mod_time
-        c.push_u32(1000); // timescale
-        c.push_u32(0); // duration (fragmented)
+        c.push_u32(1000); // timescale (ms)
+        let mvhd_dur_rel = c.buf.len() as u64;
+        c.push_u32(0); // duration (patched in finish)
         c.push_u32(0x0001_0000); // rate 1.0
         c.push_u16(0x0100); // volume 1.0
         c.push_zeros(10);
@@ -211,6 +224,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         c.end(mvhd);
 
         // Video Track (ID = 1)
+        let video_tkhd_dur_rel;
+        let video_mdhd_dur_rel;
         {
             let trak = c.begin(b"trak");
             let tkhd = c.begin_full(b"tkhd", 0, 0x0000_0003); // enabled + in_movie
@@ -218,7 +233,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.push_u32(0);
             c.push_u32(1);
             c.push_u32(0);
-            c.push_u32(0);
+            video_tkhd_dur_rel = c.buf.len() as u64;
+            c.push_u32(0); // duration in mvhd timescale (patched in finish)
             c.push_zeros(8);
             c.push_u16(0);
             c.push_u16(0);
@@ -234,7 +250,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.push_u32(0);
             c.push_u32(0);
             c.push_u32(VIDEO_TIMESCALE as u32);
-            c.push_u32(0);
+            video_mdhd_dur_rel = c.buf.len() as u64;
+            c.push_u32(0); // duration in 90kHz ticks (patched in finish)
             c.push_u16(0x55c4); // 'und'
             c.push_u16(0);
             c.end(mdhd);
@@ -303,6 +320,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         }
 
         // Audio Track (ID = 2) if enabled
+        let mut audio_tkhd_dur_rel = None;
+        let mut audio_mdhd_dur_rel = None;
         if self.audio_enabled {
             let trak = c.begin(b"trak");
             let tkhd = c.begin_full(b"tkhd", 0, 0x0000_0003);
@@ -310,7 +329,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.push_u32(0);
             c.push_u32(2);
             c.push_u32(0);
-            c.push_u32(0);
+            audio_tkhd_dur_rel = Some(c.buf.len() as u64);
+            c.push_u32(0); // duration in mvhd timescale (patched in finish)
             c.push_zeros(8);
             c.push_u16(0);
             c.push_u16(0);
@@ -326,7 +346,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.push_u32(0);
             c.push_u32(0);
             c.push_u32(AUDIO_TIMESCALE as u32);
-            c.push_u32(0);
+            audio_mdhd_dur_rel = Some(c.buf.len() as u64);
+            c.push_u32(0); // duration in 48kHz ticks (patched in finish)
             c.push_u16(0x55c4);
             c.push_u16(0);
             c.end(mdhd);
@@ -378,8 +399,13 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.end(trak);
         }
 
-        // mvex
+        // mvex with mehd (Movie Extends Header, v1 64-bit fragment_duration) + trex
         let mvex = c.begin(b"mvex");
+        let mehd = c.begin_full(b"mehd", 1, 0);
+        let mehd_dur_rel = c.buf.len() as u64;
+        c.push_u64(0); // fragment_duration in mvhd timescale (patched in finish)
+        c.end(mehd);
+
         for track_id in if self.audio_enabled { [1u32, 2].as_slice() } else { [1u32].as_slice() } {
             let trex = c.begin_full(b"trex", 0, 0);
             c.push_u32(*track_id);
@@ -393,6 +419,12 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
 
         c.end(moov);
         self.write_all_counted(&c.buf)?;
+        self.mvhd_dur_pos = Some(moov_file_base + mvhd_dur_rel);
+        self.video_tkhd_dur_pos = Some(moov_file_base + video_tkhd_dur_rel);
+        self.video_mdhd_dur_pos = Some(moov_file_base + video_mdhd_dur_rel);
+        self.audio_tkhd_dur_pos = audio_tkhd_dur_rel.map(|r| moov_file_base + r);
+        self.audio_mdhd_dur_pos = audio_mdhd_dur_rel.map(|r| moov_file_base + r);
+        self.mehd_dur_pos = Some(moov_file_base + mehd_dur_rel);
         self.moov_written = true;
         Ok(())
     }
@@ -411,16 +443,29 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             return Ok(());
         }
         let is_key = is_idr || force_keyframe_hint;
-        let mut pts_90k = (pts_ns as u128 * VIDEO_TIMESCALE as u128 / 1_000_000_000) as u64;
-        if let Some(prev) = self.last_video_pts_90k {
-            if pts_90k <= prev {
-                pts_90k = prev + 1;
-            }
-            if let Some(last_sample) = self.video_queue.last_mut() {
-                last_sample.duration_90k = (pts_90k - prev).max(1) as u32;
-            }
-        }
+        let raw_pts_90k = (pts_ns as u128 * VIDEO_TIMESCALE as u128 / 1_000_000_000) as u64;
+        let origin = *self.video_pts_origin_90k.get_or_insert(raw_pts_90k);
+        let mut pts_90k = raw_pts_90k.saturating_sub(origin);
+
         let default_dur = (VIDEO_TIMESCALE / self.fps as u64).max(1) as u32;
+        // Enforce sample duration >= 1 nominal frame interval so CFR players/ffmpeg can NEVER
+        // round two adjacent frames into the same DTS slot (even at 120fps with OS timer jitter).
+        let min_dur = default_dur as u64;
+        // Clamp extreme pause/stall gaps to 10s max per single sample to prevent u32 overflow
+        let max_dur = VIDEO_TIMESCALE * 10;
+
+        if let Some(prev) = self.last_video_pts_90k {
+            if pts_90k < prev + min_dur {
+                pts_90k = prev + min_dur;
+            }
+            let delta = (pts_90k - prev).clamp(min_dur, max_dur);
+            pts_90k = prev + delta;
+            if let Some(last_sample) = self.video_queue.last_mut() {
+                last_sample.duration_90k = delta as u32;
+            }
+        } else {
+            pts_90k = 0;
+        }
 
         // Flush previous fragment cleanly after patching its final sample duration up to this keyframe's PTS
         if is_key && self.video_queue.len() >= self.fps as usize && self.sps.is_some() && self.pps.is_some() {
@@ -430,7 +475,6 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         self.last_video_pts_90k = Some(pts_90k);
 
         self.video_queue.push(QueuedVideoSample {
-            pts_90k,
             duration_90k: default_dur,
             is_keyframe: is_key,
             payload: avcc_sample,
@@ -438,23 +482,14 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         Ok(())
     }
 
-    pub fn push_audio_packet(&mut self, pts_ns: u64, opus_pkt: &[u8]) -> Result<()> {
+    pub fn push_audio_packet(&mut self, _pts_ns: u64, opus_pkt: &[u8]) -> Result<()> {
         if !self.audio_enabled || opus_pkt.is_empty() {
             return Ok(());
         }
-        let mut pts_48k = (pts_ns as u128 * AUDIO_TIMESCALE as u128 / 1_000_000_000) as u64;
-        if let Some(prev) = self.last_audio_pts_48k {
-            if pts_48k <= prev {
-                pts_48k = prev + 1;
-            }
-            if let Some(last) = self.audio_queue.last_mut() {
-                last.duration_48k = (pts_48k - prev).clamp(120, 48_000) as u32;
-            }
-        }
-        self.last_audio_pts_48k = Some(pts_48k);
+        // Opus packets from AudioMixerEngine are fixed 20ms frames (960 samples @ 48kHz).
+        // Constant 960-tick durations guarantee strictly monotonic, zero-jitter audio DTS.
         self.audio_queue.push(QueuedAudioSample {
-            pts_48k,
-            duration_48k: 960, // 20 ms default at 48 kHz
+            duration_48k: 960,
             payload: opus_pkt.to_vec(),
         });
         Ok(())
@@ -467,15 +502,15 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         self.write_moov_if_ready()?;
 
         let moof_offset = self.bytes_written;
-        if let Some(first_v) = self.video_queue.first() {
+        let has_video = !self.video_queue.is_empty();
+        let has_audio = self.audio_enabled && !self.audio_queue.is_empty();
+
+        if has_video {
             self.frag_entries.push(FragIndexEntry {
-                time_90k: first_v.pts_90k,
+                time_90k: self.video_base_decode_90k,
                 moof_offset,
             });
         }
-
-        let has_video = !self.video_queue.is_empty();
-        let has_audio = self.audio_enabled && !self.audio_queue.is_empty();
 
         let mut moof_c = BoxCursor::new();
         let moof = moof_c.begin(b"moof");
@@ -496,7 +531,8 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             moof_c.push_u32(1);
             moof_c.end(tfhd);
 
-            let base_time = self.video_queue.first().map(|s| s.pts_90k).unwrap_or(self.video_base_decode_90k);
+            // Strictly contiguous cumulative decode time across fragments (zero DTS gaps or overlaps)
+            let base_time = self.video_base_decode_90k;
             let tfdt = moof_c.begin_full(b"tfdt", 1, 0);
             moof_c.push_u64(base_time);
             moof_c.end(tfdt);
@@ -508,11 +544,12 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             moof_c.push_i32(0); // patched once moof size is known
 
             for s in &self.video_queue {
-                moof_c.push_u32(s.duration_90k);
+                let dur = s.duration_90k.max(1);
+                moof_c.push_u32(dur);
                 moof_c.push_u32(s.payload.len() as u32);
                 let sflags: u32 = if s.is_keyframe { 0x0200_0000 } else { 0x0101_0000 };
                 moof_c.push_u32(sflags);
-                self.video_base_decode_90k = s.pts_90k + s.duration_90k as u64;
+                self.video_base_decode_90k += dur as u64;
             }
             moof_c.end(trun);
             moof_c.end(traf);
@@ -524,7 +561,7 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             moof_c.push_u32(2);
             moof_c.end(tfhd);
 
-            let base_time = self.audio_queue.first().map(|s| s.pts_48k).unwrap_or(self.audio_base_decode_48k);
+            let base_time = self.audio_base_decode_48k;
             let tfdt = moof_c.begin_full(b"tfdt", 1, 0);
             moof_c.push_u64(base_time);
             moof_c.end(tfdt);
@@ -535,9 +572,10 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             moof_c.push_i32(0);
 
             for s in &self.audio_queue {
-                moof_c.push_u32(s.duration_48k);
+                let dur = s.duration_48k.max(1);
+                moof_c.push_u32(dur);
                 moof_c.push_u32(s.payload.len() as u32);
-                self.audio_base_decode_48k = s.pts_48k + s.duration_48k as u64;
+                self.audio_base_decode_48k += dur as u64;
             }
             moof_c.end(trun);
             moof_c.end(traf);
@@ -574,13 +612,31 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
         Ok(())
     }
 
+    fn patch_u32_at(&mut self, pos: u64, val: u32) -> Result<()> {
+        self.writer.seek(SeekFrom::Start(pos))?;
+        self.writer.write_all(&val.to_be_bytes())?;
+        Ok(())
+    }
+
+    fn patch_u64_at(&mut self, pos: u64, val: u64) -> Result<()> {
+        self.writer.seek(SeekFrom::Start(pos))?;
+        self.writer.write_all(&val.to_be_bytes())?;
+        Ok(())
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         if !self.video_queue.is_empty() || !self.audio_queue.is_empty() {
             if self.sps.is_some() && self.pps.is_some() {
                 self.flush_fragment()?;
             }
         }
-        if self.moov_written && !self.frag_entries.is_empty() {
+        if !self.moov_written || self.video_base_decode_90k == 0 {
+            return Err(VexrecError::Muxer(
+                "No encoded video frames were written to MP4 container".into(),
+            ));
+        }
+
+        if !self.frag_entries.is_empty() {
             let mut c = BoxCursor::new();
             let mfra = c.begin(b"mfra");
             let tfra = c.begin_full(b"tfra", 1, 0);
@@ -604,8 +660,42 @@ impl<W: Write + Seek> FragmentedMp4Muxer<W> {
             c.end(mfra);
             self.write_all_counted(&c.buf)?;
         }
+
         self.writer.flush()?;
-        let _ = self.writer.get_mut().seek(SeekFrom::End(0));
+
+        // Patch exact finalized durations into moov (mvhd / tkhd / mdhd / mehd) so GStreamer/WebKitGTK,
+        // VLC, Chrome, and ffprobe all read the exact total duration immediately without heuristics.
+        let video_dur_90k = self.video_base_decode_90k;
+        let audio_dur_48k = self.audio_base_decode_48k;
+        let video_dur_ms = (video_dur_90k as u128 * 1000 / VIDEO_TIMESCALE as u128) as u64;
+        let audio_dur_ms = if self.audio_enabled {
+            (audio_dur_48k as u128 * 1000 / AUDIO_TIMESCALE as u128) as u64
+        } else {
+            0
+        };
+        let movie_dur_ms = video_dur_ms.max(audio_dur_ms).max(1);
+
+        if let Some(pos) = self.mvhd_dur_pos {
+            self.patch_u32_at(pos, movie_dur_ms.min(u32::MAX as u64) as u32)?;
+        }
+        if let Some(pos) = self.video_tkhd_dur_pos {
+            self.patch_u32_at(pos, video_dur_ms.min(u32::MAX as u64) as u32)?;
+        }
+        if let Some(pos) = self.video_mdhd_dur_pos {
+            self.patch_u32_at(pos, video_dur_90k.min(u32::MAX as u64) as u32)?;
+        }
+        if let Some(pos) = self.audio_tkhd_dur_pos {
+            self.patch_u32_at(pos, audio_dur_ms.min(u32::MAX as u64) as u32)?;
+        }
+        if let Some(pos) = self.audio_mdhd_dur_pos {
+            self.patch_u32_at(pos, audio_dur_48k.min(u32::MAX as u64) as u32)?;
+        }
+        if let Some(pos) = self.mehd_dur_pos {
+            self.patch_u64_at(pos, movie_dur_ms)?;
+        }
+
+        self.writer.flush()?;
+        self.writer.seek(SeekFrom::End(0))?;
         Ok(())
     }
 }

@@ -9,31 +9,49 @@ use vexrec_display::detect_wayland_session_kind;
 use wayland_pipewire::WaylandCaptureSource;
 use x11::X11CaptureSource;
 
+/// Selects whether recording captures the full desktop, a fixed screen region,
+/// or a specific unobscured application window (optionally cropped to a window-local sub-region).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    Fullscreen,
+    Region(Rect),
+    Window {
+        window_id: u64,
+        local_crop: Option<Rect>,
+    },
+}
+
 pub enum VideoCaptureSource {
     X11(X11CaptureSource),
     Wayland(WaylandCaptureSource),
 }
 
 impl VideoCaptureSource {
-    pub fn open_auto(crop: Option<Rect>, fps: u32, include_cursor: bool) -> Result<Self> {
+    pub fn open_auto(target: CaptureTarget, fps: u32, include_cursor: bool) -> Result<Self> {
         let is_wayland = std::env::var("XDG_SESSION_TYPE")
             .map(|s| s.eq_ignore_ascii_case("wayland"))
             .unwrap_or(false)
             || std::env::var_os("WAYLAND_DISPLAY").is_some();
 
+        let wl_crop = match target {
+            CaptureTarget::Fullscreen => None,
+            CaptureTarget::Region(r) => Some(r),
+            CaptureTarget::Window { local_crop, .. } => local_crop,
+        };
+
         if is_wayland {
             let kind = detect_wayland_session_kind();
-            if let Ok(wl) = WaylandCaptureSource::open(kind, crop, fps, include_cursor) {
+            if let Ok(wl) = WaylandCaptureSource::open(kind, wl_crop, fps, include_cursor) {
                 return Ok(Self::Wayland(wl));
             }
         }
 
-        match X11CaptureSource::open(crop, include_cursor) {
+        match X11CaptureSource::open(target, include_cursor) {
             Ok(x11) => Ok(Self::X11(x11)),
             Err(x_err) => {
                 if !is_wayland {
                     let kind = detect_wayland_session_kind();
-                    if let Ok(wl) = WaylandCaptureSource::open(kind, crop, fps, include_cursor) {
+                    if let Ok(wl) = WaylandCaptureSource::open(kind, wl_crop, fps, include_cursor) {
                         return Ok(Self::Wayland(wl));
                     }
                 }
@@ -58,7 +76,7 @@ impl VideoCaptureSource {
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Self::X11(_) => "X11-MIT-SHM",
+            Self::X11(s) => s.backend_name(),
             Self::Wayland(WaylandCaptureSource::Screencopy { .. }) => "Wayland-wlr-screencopy",
             Self::Wayland(WaylandCaptureSource::PipeWire(_)) => "Wayland-PipeWire",
         }

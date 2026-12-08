@@ -18,6 +18,7 @@ use vexrec_core::geometry::Rect;
 use vexrec_display::{
     connect_auto, DisplayBackend, DisplayEvent, HotkeyAction, WindowRole,
 };
+use vexrec_media::capture::CaptureTarget;
 use vexrec_media::recorder::{RecordingPipeline, RecordingSummary};
 use vexrec_media::snapshot::save_snapshot;
 use vexrec_os::dbus::{
@@ -530,14 +531,37 @@ impl DaemonApp {
             }
             OverlayOutcome::StartRecording {
                 crop,
+                window_id,
+                local_crop,
                 record_mic,
                 record_desktop,
+                record_cursor,
             } => {
                 self.persist_overlay_selection();
                 self.overlay.hide(&mut *self.backend);
                 self.backend.sync_and_wait_frame();
 
-                if let Err(e) = self.start_recording(crop, record_mic, record_desktop) {
+                let target = if let Some(wid) = window_id {
+                    CaptureTarget::Window {
+                        window_id: wid,
+                        local_crop,
+                    }
+                } else if let Some(r) = crop {
+                    CaptureTarget::Region(r)
+                } else {
+                    CaptureTarget::Fullscreen
+                };
+
+                // Skip static screen recording frame for movable windows
+                let frame_rect = if window_id.is_some() { None } else { crop };
+
+                if let Err(e) = self.start_recording(
+                    target,
+                    frame_rect,
+                    record_mic,
+                    record_desktop,
+                    record_cursor,
+                ) {
                     error!("Failed to start recording: {e}");
                 }
             }
@@ -640,9 +664,11 @@ impl DaemonApp {
 
     fn start_recording(
         &mut self,
-        crop: Option<Rect>,
+        target: CaptureTarget,
+        frame_rect: Option<Rect>,
         record_mic: bool,
         record_desktop: bool,
+        record_cursor: bool,
     ) -> Result<()> {
         if self.recorder.is_some() {
             let _ = self.stop_recording();
@@ -656,10 +682,13 @@ impl DaemonApp {
             ext,
         );
 
+        let mut rec_cfg = self.config.clone();
+        rec_cfg.recording.show_cursor = record_cursor;
+
         let pipeline = RecordingPipeline::start(
-            self.config.clone(),
+            rec_cfg,
             out_path,
-            crop,
+            target,
             record_mic,
             record_desktop,
         )?;
@@ -671,8 +700,8 @@ impl DaemonApp {
         }
         self.frame.show(
             &mut *self.backend,
-            crop,
-            self.config.recording.show_recording_frame,
+            frame_rect,
+            self.config.recording.show_recording_frame && frame_rect.is_some(),
         );
         Ok(())
     }

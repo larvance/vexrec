@@ -374,7 +374,7 @@ fn test_window_mosaic_and_record_window_and_window_region_zoom() {
         windows.clone(),
     );
 
-    // Record > Window: clicking first card starts recording that window rect instead of screenshotting!
+    // Record > Window: clicking first card starts recording that specific window ID (unobscured)
     click_pill_button(&mut overlay, &mut backend, PillButtonId::TargetWindow);
     click_pill_button(&mut overlay, &mut backend, PillButtonId::ModeRecord);
     let card0 = layouts[0].card_rect;
@@ -383,10 +383,35 @@ fn test_window_mosaic_and_record_window_and_window_region_zoom() {
     let card_out = overlay.on_pointer_button(&mut backend, 1, true, cx0, cy0);
     let _ = overlay.on_pointer_button(&mut backend, 1, false, cx0, cy0);
     match card_out {
-        OverlayOutcome::StartRecording { crop, .. } => {
+        OverlayOutcome::StartRecording {
+            crop,
+            window_id,
+            local_crop,
+            record_cursor,
+            ..
+        } => {
             assert_eq!(crop, Some(windows[0].rect));
+            assert_eq!(window_id, Some(windows[0].id));
+            assert!(local_crop.is_none());
+            assert!(record_cursor);
         }
         other => panic!("Record > Window should start recording, got {:?}", other),
+    }
+
+    // ToggleCursor off -> StartRecording must emit record_cursor = false
+    click_pill_button(&mut overlay, &mut backend, PillButtonId::ToggleCursor);
+    let card_out_no_cursor = overlay.on_pointer_button(&mut backend, 1, true, cx0, cy0);
+    let _ = overlay.on_pointer_button(&mut backend, 1, false, cx0, cy0);
+    match card_out_no_cursor {
+        OverlayOutcome::StartRecording {
+            window_id,
+            record_cursor,
+            ..
+        } => {
+            assert_eq!(window_id, Some(windows[0].id));
+            assert!(!record_cursor, "ToggleCursor should disable cursor capture");
+        }
+        other => panic!("Expected StartRecording with cursor off, got {:?}", other),
     }
 
     // Window Region zoom interpolation + Escape backs out of zoom

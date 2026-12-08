@@ -22,7 +22,14 @@ pub enum OverlayOutcome {
     None,
     Cancel,
     CaptureScreenshot { img: PixelImage, save_as: bool },
-    StartRecording { crop: Option<Rect>, record_mic: bool, record_desktop: bool },
+    StartRecording {
+        crop: Option<Rect>,
+        window_id: Option<u64>,
+        local_crop: Option<Rect>,
+        record_mic: bool,
+        record_desktop: bool,
+        record_cursor: bool,
+    },
     OpenSettings,
     RefreshCapture,
 }
@@ -36,6 +43,7 @@ pub struct FreezeOverlayController {
     target_mode: TargetMode,
     mic_enabled: bool,
     audio_enabled: bool,
+    cursor_enabled: bool,
     desktop: Option<PixelImage>,
     edge_map: Option<EdgeMap>,
     zoom_edge_map: Option<(usize, EdgeMap)>,
@@ -70,6 +78,7 @@ impl FreezeOverlayController {
             target_mode: TargetMode::Selection,
             mic_enabled: false,
             audio_enabled: false,
+            cursor_enabled: true,
             desktop: None,
             edge_map: None,
             zoom_edge_map: None,
@@ -147,6 +156,7 @@ impl FreezeOverlayController {
         };
         self.mic_enabled = cfg.audio.capture_microphone;
         self.audio_enabled = cfg.audio.capture_desktop;
+        self.cursor_enabled = cfg.recording.show_cursor;
         self.desktop = Some(desktop);
 
         self.selection = cfg.screenshot.last_region.and_then(|r| {
@@ -949,6 +959,11 @@ impl FreezeOverlayController {
                 self.layout_pill();
                 self.present_dirty(backend, Some(self.pill_rect.outset(16)));
             }
+            PillButtonId::ToggleCursor => {
+                self.cursor_enabled = !self.cursor_enabled;
+                self.layout_pill();
+                self.present_dirty(backend, Some(self.pill_rect.outset(16)));
+            }
             PillButtonId::DoneOrRecord => return self.trigger_primary_action(false),
             PillButtonId::SaveAs => return self.trigger_primary_action(true),
             PillButtonId::Settings => return OverlayOutcome::OpenSettings,
@@ -967,8 +982,11 @@ impl FreezeOverlayController {
                 if win_rect.width >= 16 && win_rect.height >= 16 {
                     OverlayOutcome::StartRecording {
                         crop: Some(win_rect),
+                        window_id: Some(card.window.id),
+                        local_crop: None,
                         record_mic: self.mic_enabled,
                         record_desktop: self.audio_enabled,
+                        record_cursor: self.cursor_enabled,
                     }
                 } else {
                     OverlayOutcome::None
@@ -1012,8 +1030,11 @@ impl FreezeOverlayController {
                 },
                 ActionMode::Record => OverlayOutcome::StartRecording {
                     crop: None,
+                    window_id: None,
+                    local_crop: None,
                     record_mic: self.mic_enabled,
                     record_desktop: self.audio_enabled,
+                    record_cursor: self.cursor_enabled,
                 },
             },
             TargetMode::Selection => {
@@ -1042,8 +1063,11 @@ impl FreezeOverlayController {
                         };
                         OverlayOutcome::StartRecording {
                             crop,
+                            window_id: None,
+                            local_crop: None,
                             record_mic: self.mic_enabled,
                             record_desktop: self.audio_enabled,
+                            record_cursor: self.cursor_enabled,
                         }
                     }
                 }
@@ -1111,8 +1135,11 @@ impl FreezeOverlayController {
                         .clamp_bounds(self.screen_w, self.screen_h);
                         OverlayOutcome::StartRecording {
                             crop: Some(abs_rect),
+                            window_id: Some(card.window.id),
+                            local_crop: Some(local_crop),
                             record_mic: self.mic_enabled,
                             record_desktop: self.audio_enabled,
+                            record_cursor: self.cursor_enabled,
                         }
                     }
                 }
@@ -1193,7 +1220,7 @@ impl FreezeOverlayController {
             sep_after: bool,
         }
 
-        let mut items = Vec::with_capacity(12);
+        let mut items = Vec::with_capacity(13);
         items.push(Spec { id: PillButtonId::ModeScreenshot, label: "Screenshot", sep_after: false });
         items.push(Spec { id: PillButtonId::ModeRecord, label: "Record", sep_after: true });
 
@@ -1211,6 +1238,11 @@ impl FreezeOverlayController {
             items.push(Spec {
                 id: PillButtonId::ToggleAudio,
                 label: if self.audio_enabled { "Audio: ON" } else { "Audio: OFF" },
+                sep_after: false,
+            });
+            items.push(Spec {
+                id: PillButtonId::ToggleCursor,
+                label: if self.cursor_enabled { "Cursor: ON" } else { "Cursor: OFF" },
                 sep_after: true,
             });
             items.push(Spec { id: PillButtonId::DoneOrRecord, label: "Record", sep_after: true });
@@ -1777,6 +1809,7 @@ impl FreezeOverlayController {
                 PillButtonId::TargetFullscreen => self.target_mode == TargetMode::Fullscreen,
                 PillButtonId::ToggleMic => self.mic_enabled,
                 PillButtonId::ToggleAudio => self.audio_enabled,
+                PillButtonId::ToggleCursor => self.cursor_enabled,
                 _ => false,
             };
 
@@ -1789,6 +1822,7 @@ impl FreezeOverlayController {
                 PillButtonId::TargetFullscreen => "Full Screen",
                 PillButtonId::ToggleMic => if self.mic_enabled { "Mic: ON" } else { "Mic: OFF" },
                 PillButtonId::ToggleAudio => if self.audio_enabled { "Audio: ON" } else { "Audio: OFF" },
+                PillButtonId::ToggleCursor => if self.cursor_enabled { "Cursor: ON" } else { "Cursor: OFF" },
                 PillButtonId::DoneOrRecord => {
                     if self.action_mode == ActionMode::Record {
                         "Record"
@@ -1815,7 +1849,7 @@ impl FreezeOverlayController {
                         )
                     }
                 }
-                PillButtonId::ToggleMic | PillButtonId::ToggleAudio => {
+                PillButtonId::ToggleMic | PillButtonId::ToggleAudio | PillButtonId::ToggleCursor => {
                     if active {
                         (
                             if hovered { [22, 163, 74, 235] } else { [22, 163, 74, 185] },
@@ -1874,7 +1908,7 @@ impl FreezeOverlayController {
             let has_sep = match b.id {
                 PillButtonId::ModeRecord
                 | PillButtonId::TargetFullscreen
-                | PillButtonId::ToggleAudio
+                | PillButtonId::ToggleCursor
                 | PillButtonId::SaveAs => true,
                 PillButtonId::DoneOrRecord => self.action_mode == ActionMode::Record,
                 _ => false,

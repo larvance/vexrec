@@ -12,11 +12,10 @@ use vexrec_core::buffer::{FrameBacking, PixelFormat, VideoFrame};
 use vexrec_core::config::VexrecConfig;
 use vexrec_core::error::{Result, VexrecError};
 use vexrec_core::formats::{ContainerFormat, VideoCodec};
-use vexrec_core::geometry::Rect;
 use vexrec_os::simd::bgrx_to_rgba;
 
 use crate::audio::{monotonic_now_ns, AudioMixerEngine, EncodedAudioPacket};
-use crate::capture::VideoCaptureSource;
+use crate::capture::{CaptureTarget, VideoCaptureSource};
 use crate::encoder::sw::OpenH264Encoder;
 use crate::encoder::{create_best_encoder, VideoEncoder};
 use crate::mux::MediaMuxer;
@@ -106,7 +105,7 @@ impl RecordingPipeline {
     pub fn start(
         mut cfg: VexrecConfig,
         output_path: PathBuf,
-        crop: Option<Rect>,
+        target: CaptureTarget,
         record_mic: bool,
         record_desktop: bool,
     ) -> Result<Self> {
@@ -127,7 +126,7 @@ impl RecordingPipeline {
             cfg.recording.video_codec = VideoCodec::H264;
         }
 
-        let mut source = VideoCaptureSource::open_auto(crop, req_fps, cfg.recording.show_cursor)?;
+        let mut source = VideoCaptureSource::open_auto(target, req_fps, cfg.recording.show_cursor)?;
         let width = source.width();
         let height = source.height();
         let src_name = source.backend_name();
@@ -288,6 +287,7 @@ impl RecordingPipeline {
             .name("vexrec-rec-cap".into())
             .spawn(move || {
                 info!(capture = src_name, width, height, fps = req_fps, "Recording capture loop started");
+                let capture_origin_ns = monotonic_now_ns();
                 let mut frame_idx: u64 = 0;
 
                 while !stop_cap.load(Ordering::Relaxed) {
@@ -299,7 +299,7 @@ impl RecordingPipeline {
                     let target_elapsed_ns = frame_idx * frame_interval_ns;
                     let now_ns = monotonic_now_ns();
                     let p_ns = paused_total_cap.load(Ordering::Relaxed);
-                    let elapsed_ns = now_ns.saturating_sub(start_mono_ns).saturating_sub(p_ns);
+                    let elapsed_ns = now_ns.saturating_sub(capture_origin_ns).saturating_sub(p_ns);
 
                     if elapsed_ns + 500_000 < target_elapsed_ns {
                         let wait = target_elapsed_ns - elapsed_ns;
@@ -317,7 +317,10 @@ impl RecordingPipeline {
                                 }
                                 Err(TrySendError::Disconnected(_)) => break,
                             }
-                            frame_idx += 1;
+                            // Advance to the next wall-clock frame slot instead of bursting
+                            // back-to-back frames to catch up after startup or capture stalls.
+                            let next_slot = (elapsed_ns / frame_interval_ns) + 1;
+                            frame_idx = (frame_idx + 1).max(next_slot);
                         }
                         Err(e) => {
                             warn!("Capture frame skipped: {e}");
@@ -408,8 +411,15 @@ impl RecordingPipeline {
         }
         if let Some(h) = self.mux_thread.take() {
             match h.join() {
-                Ok(res) => res?,
-                Err(_) => return Err(VexrecError::Encoding("Mux thread panicked".into())),
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = std::fs::remove_file(&self.output_path);
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&self.output_path);
+                    return Err(VexrecError::Encoding("Mux thread panicked".into()));
+                }
             }
         }
 

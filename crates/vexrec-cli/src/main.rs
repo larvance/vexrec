@@ -19,7 +19,7 @@ use vexrec_core::geometry::Rect;
 use vexrec_core::xdg;
 use vexrec_display::connect_auto;
 use vexrec_media::audio::pulse_simple::is_pulse_available;
-use vexrec_media::capture::is_pipewire_available;
+use vexrec_media::capture::{is_pipewire_available, CaptureTarget};
 use vexrec_media::encoder::nvenc::probe_nvenc_runtime;
 use vexrec_media::encoder::vaapi::probe_vaapi_h264;
 use vexrec_media::encoder::vulkan_video::probe_vulkan_video;
@@ -450,6 +450,7 @@ fn run_screenshot_cmd(args: &[&str]) -> std::result::Result<(), String> {
 fn run_record_cmd(args: &[&str]) -> std::result::Result<(), String> {
     let mut cfg = VexrecConfig::load().unwrap_or_default();
     let mut crop: Option<Rect> = None;
+    let mut window_id: Option<u64> = None;
     let mut duration_secs: Option<u64> = None;
     let mut output: Option<PathBuf> = None;
     let mut mic = cfg.audio.capture_microphone;
@@ -467,6 +468,8 @@ fn run_record_cmd(args: &[&str]) -> std::result::Result<(), String> {
                            --encoder auto|vaapi|vulkan|nvenc|cpu\n    \
                            --quality low|medium|high|lossless\n    \
                            --crop X,Y,W,H       Capture crop rectangle\n    \
+                           --window XID         Record a specific X11 window (decimal or 0x hex)\n    \
+                           --cursor / --no-cursor  Include/exclude mouse cursor\n    \
                            --mic / --no-mic     Enable/disable microphone\n    \
                            --desktop-audio / --no-desktop-audio\n    \
                            --duration SECS      Auto-stop after N seconds\n    \
@@ -521,6 +524,19 @@ fn run_record_cmd(args: &[&str]) -> std::result::Result<(), String> {
                 let v = args.get(i).ok_or("--crop requires X,Y,W,H")?;
                 crop = Some(parse_crop_rect(v).ok_or("Invalid --crop, expected X,Y,W,H")?);
             }
+            "--window" => {
+                i += 1;
+                let v = args.get(i).ok_or("--window requires an X11 window ID")?;
+                let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    v.parse::<u64>()
+                }
+                .map_err(|_| "Invalid --window ID")?;
+                window_id = Some(parsed);
+            }
+            "--cursor" => cfg.recording.show_cursor = true,
+            "--no-cursor" => cfg.recording.show_cursor = false,
             "--mic" => mic = true,
             "--no-mic" => mic = false,
             "--desktop-audio" => desktop_audio = true,
@@ -555,6 +571,17 @@ fn run_record_cmd(args: &[&str]) -> std::result::Result<(), String> {
         )
     });
 
+    let target = if let Some(wid) = window_id {
+        CaptureTarget::Window {
+            window_id: wid,
+            local_crop: crop,
+        }
+    } else if let Some(r) = crop {
+        CaptureTarget::Region(r)
+    } else {
+        CaptureTarget::Fullscreen
+    };
+
     STOP_SIGNAL.store(false, Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGINT, handle_sig as *const () as libc::sighandler_t);
@@ -562,7 +589,7 @@ fn run_record_cmd(args: &[&str]) -> std::result::Result<(), String> {
     }
 
     println!("Starting recording -> {}", out_path.display());
-    let pipeline = RecordingPipeline::start(cfg, out_path, crop, mic, desktop_audio)
+    let pipeline = RecordingPipeline::start(cfg, out_path, target, mic, desktop_audio)
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
     println!("Recording active. Press Ctrl+C to stop cleanly...");

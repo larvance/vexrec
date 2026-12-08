@@ -1915,6 +1915,84 @@ impl DisplayBackend for X11Display {
 }
 
 impl X11Display {
+    /// Captures a specific X11 window unobscured via XComposite `name_window_pixmap`,
+    /// optionally cropping to a window-local rectangle and compositing the XFixes cursor
+    /// at its live window-relative position.
+    pub fn capture_window_region(
+        &mut self,
+        window_id: u64,
+        local_crop: Option<Rect>,
+        include_cursor: bool,
+    ) -> Result<PixelImage> {
+        let win = window_id as u32;
+        let geom = self
+            .conn
+            .get_geometry(win)
+            .map_err(|e| VexrecError::Display(e.to_string()))?
+            .reply()
+            .map_err(|e| VexrecError::Display(e.to_string()))?;
+
+        let mut target = win;
+        let mut tw = geom.width;
+        let mut th = geom.height;
+        if let Ok(tr_cookie) = self.conn.query_tree(win) {
+            if let Ok(tr) = tr_cookie.reply() {
+                if tr.parent != self.root {
+                    if let Ok(pg_cookie) = self.conn.get_geometry(tr.parent) {
+                        if let Ok(pg) = pg_cookie.reply() {
+                            if pg.width >= geom.width && pg.height >= geom.height {
+                                target = tr.parent;
+                                tw = pg.width;
+                                th = pg.height;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut img = self
+            .capture_window_drawable(win, target, tw, th)
+            .or_else(|_| self.capture_drawable_fast(win, 0, 0, geom.width.max(1), geom.height.max(1)))?;
+
+        let (origin_x, origin_y) = if include_cursor {
+            self.conn
+                .translate_coordinates(target, self.root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| (r.dst_x as i32, r.dst_y as i32))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+
+        if let Some(crop) = local_crop {
+            let clamped = crop.clamp_bounds(img.width, img.height);
+            if clamped.width >= 2 && clamped.height >= 2 {
+                if let Some(mut cropped) = img.crop_rect(
+                    clamped.x.max(0) as u32,
+                    clamped.y.max(0) as u32,
+                    clamped.width,
+                    clamped.height,
+                ) {
+                    if include_cursor {
+                        self.overlay_cursor_onto_bgra(
+                            &mut cropped,
+                            origin_x + clamped.x,
+                            origin_y + clamped.y,
+                        );
+                    }
+                    return Ok(cropped);
+                }
+            }
+        }
+
+        if include_cursor {
+            self.overlay_cursor_onto_bgra(&mut img, origin_x, origin_y);
+        }
+        Ok(img)
+    }
+
     fn capture_window_drawable(
         &mut self,
         win: u32,

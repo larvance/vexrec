@@ -43,6 +43,7 @@ pub enum PillButtonId {
     TargetFullscreen,
     ToggleMic,
     ToggleAudio,
+    ToggleCursor,
     DoneOrRecord,
     SaveAs,
     Settings,

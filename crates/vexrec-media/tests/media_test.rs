@@ -11,7 +11,7 @@ use vexrec_media::encoder::vaapi::probe_vaapi_h264;
 use vexrec_media::encoder::vulkan_video::probe_vulkan_video;
 use vexrec_media::encoder::VideoEncoder;
 use vexrec_media::mux::MediaMuxer;
-use vexrec_media::{save_snapshot, RecordingPipeline};
+use vexrec_media::{save_snapshot, CaptureTarget, RecordingPipeline};
 
 fn make_gradient_frame(w: u32, h: u32, idx: u32) -> VideoFrame {
     let stride = w * 4;
@@ -196,7 +196,7 @@ fn test_live_short_recording_if_display_available() {
     let pipe = match RecordingPipeline::start(
         cfg,
         out_mp4.clone(),
-        Some(Rect::new(0, 0, 320, 240)),
+        CaptureTarget::Region(Rect::new(0, 0, 320, 240)),
         false,
         false,
     ) {
@@ -289,3 +289,100 @@ fn test_vaapi_raw_bitstream_and_ffmpeg_decode() {
     );
 }
 
+#[test]
+fn test_fmp4_patched_duration_headers_and_monotonic_dts() {
+    let dir = std::env::temp_dir().join(format!("vexrec_fmp4_dur_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let mp4_path = dir.join("multi_frag.mp4");
+
+    let mut enc = OpenH264Encoder::new(160, 120, 30, VideoQuality::Medium).unwrap();
+    let mut muxer = MediaMuxer::create(
+        &mp4_path,
+        ContainerFormat::Mp4,
+        160,
+        120,
+        30,
+        VideoCodec::H264,
+        2,
+        false,
+        312,
+    )
+    .unwrap();
+
+    // Feed 150 frames (~5.0s at 30fps) with a non-zero initial offset and jitter/burst timestamps
+    // to verify that fMP4 normalizes origin to 0, maintains strictly monotonic DTS, and patches
+    // mvhd/tkhd/mdhd/mehd with the true ~5.0s duration across multiple moof fragments.
+    let start_offset_ns = 35_000_000u64;
+    for i in 0..150u32 {
+        let mut vf = make_gradient_frame(160, 120, i);
+        let nominal_ns = start_offset_ns + (i as u64) * 33_333_333;
+        // Inject occasional tiny burst jitter to ensure muxer clamps cleanly
+        vf.pts_ns = if i == 5 { nominal_ns - 28_000_000 } else { nominal_ns };
+        let force_key = i % 30 == 0;
+        let pkts = enc.encode(&vf, force_key).unwrap();
+        if let Some((sps, pps)) = enc.sps_pps() {
+            muxer.set_h264_params(sps.to_vec(), pps.to_vec());
+        }
+        for p in pkts {
+            muxer.push_video_frame(p.pts_ns, p.is_keyframe, &p.data).unwrap();
+        }
+    }
+    muxer.finish().unwrap();
+
+    let data = fs::read(&mp4_path).unwrap();
+    // Locate mvhd and mehd boxes inside moov and verify non-zero ~5000ms patched durations
+    let mvhd_pos = data.windows(4).position(|w| w == b"mvhd").expect("mvhd box missing");
+    // mvhd fullbox v0: 4(type) + 4(ver/flags) + 4(creation) + 4(mod) + 4(timescale) + 4(duration)
+    let mvhd_dur_ms = u32::from_be_bytes(data[mvhd_pos + 20..mvhd_pos + 24].try_into().unwrap());
+    assert!(
+        (4800..=5400).contains(&mvhd_dur_ms),
+        "Expected mvhd duration ~5000ms, got {mvhd_dur_ms}ms"
+    );
+
+    let mehd_pos = data.windows(4).position(|w| w == b"mehd").expect("mehd box missing");
+    // mehd fullbox v1: 4(type) + 4(ver/flags) + 8(fragment_duration)
+    let mehd_dur_ms = u64::from_be_bytes(data[mehd_pos + 8..mehd_pos + 16].try_into().unwrap());
+    assert_eq!(
+        mehd_dur_ms, mvhd_dur_ms as u64,
+        "mehd fragment_duration should match mvhd duration"
+    );
+
+    if let Ok(dec) = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&mp4_path)
+        .args(["-f", "null", "-"])
+        .output()
+    {
+        let err_txt = String::from_utf8_lossy(&dec.stderr);
+        assert!(
+            dec.status.success() && err_txt.trim().is_empty(),
+            "Multi-fragment MP4 produced ffmpeg warnings/errors: {err_txt}"
+        );
+    }
+
+    if let Ok(probe) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&mp4_path)
+        .output()
+    {
+        if probe.status.success() {
+            let dur: f64 = String::from_utf8_lossy(&probe.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
+            assert!(
+                (4.7..=5.4).contains(&dur),
+                "Expected ffprobe duration ~5.0s, got {dur}s"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
